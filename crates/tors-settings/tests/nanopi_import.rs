@@ -11,8 +11,7 @@ use tors_settings::{
     REDB_FILENAME,
 };
 
-const NANOPI_DB_PATH: &str =
-    r"C:\Users\User\.gemini\antigravity\brain\7f9c8ae5-310d-4f8e-bee3-afde4fa4d24f\scratch\nanopi_config.db";
+const NANOPI_DB_ENV: &str = "TORRSERVER_CONFIG_DB";
 
 const BLACK_HAWK_DOWN_HASH: &str = "b78ce278fc8f1b7e57d95b09f0a9629fdf8a6af8";
 
@@ -28,9 +27,13 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn nanopi_config_db_reads_and_auto_imports_losslessly() {
-    let src = Path::new(NANOPI_DB_PATH);
+    let Ok(db_path) = std::env::var(NANOPI_DB_ENV) else {
+        eprintln!("Skipping nanopi_config_db test: set {NANOPI_DB_ENV} to a config.db snapshot path");
+        return;
+    };
+    let src = Path::new(&db_path);
     if !src.exists() {
-        eprintln!("Skipping nanopi_config.db test: file not found at {NANOPI_DB_PATH}");
+        eprintln!("Skipping nanopi_config_db test: file not found at {db_path}");
         return;
     }
 

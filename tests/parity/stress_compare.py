@@ -33,7 +33,7 @@ if SCRIPT_DIR not in sys.path:
 import run_parity as rp  # noqa: E402
 
 DEFAULT_GO_BIN = rp.DEFAULT_GO_BIN
-DEFAULT_RUST_BIN = r"E:\Projects\ToRSServer\target\release\torrserver.exe"
+DEFAULT_RUST_BIN = str(rp.REPO_ROOT / "target" / "release" / f"torrserver{rp._EXE}")
 
 
 def pct(vals: Sequence[float], p: float) -> float:

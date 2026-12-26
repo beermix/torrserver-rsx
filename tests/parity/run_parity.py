@@ -3,8 +3,8 @@
 Exhaustive differential Go-vs-Rust parity harness for ToRSServer (MatriX.153-rs).
 
 Launches BOTH:
-  - Go reference:  E:\\Projects\\ToRSServer\\target\\go-torrserver.exe
-  - Rust target:   E:\\Projects\\ToRSServer\\target\\debug\\torrserver.exe
+  - Go reference:  <repo>/target/go-torrserver(.exe)
+  - Rust target:   <repo>/target/debug/torrserver(.exe)
 
 on ephemeral free loopback TCP ports with isolated temporary directories,
 backed by a pure-Python loopback BitTorrent seeder (BEP 3 + BEP 10 + BEP 9
@@ -38,11 +38,14 @@ import traceback
 import urllib.parse
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
-DEFAULT_GO_BIN = r"E:\Projects\ToRSServer\target\go-torrserver.exe"
-DEFAULT_RUST_BIN = r"E:\Projects\ToRSServer\target\debug\torrserver.exe"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_EXE = ".exe" if os.name == "nt" else ""
+DEFAULT_GO_BIN = str(REPO_ROOT / "target" / f"go-torrserver{_EXE}")
+DEFAULT_RUST_BIN = str(REPO_ROOT / "target" / "debug" / f"torrserver{_EXE}")
 
 HTTP_TIMEOUT = 20.0
 STREAM_TIMEOUT = 30.0
