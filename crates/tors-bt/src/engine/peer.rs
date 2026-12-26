@@ -543,7 +543,15 @@ pub async fn run_peer_session(
                         let idx = u32::from_be_bytes(frame_buf[5..9].try_into().unwrap());
                         let begin = u32::from_be_bytes(frame_buf[9..13].try_into().unwrap());
                         let length = u32::from_be_bytes(frame_buf[13..17].try_into().unwrap());
-                        peer_inflight.remove(&BlockRequest { piece: idx, begin, length });
+                        let req = BlockRequest {
+                            piece: idx,
+                            begin,
+                            length,
+                        };
+                        peer_inflight.remove(&req);
+                        if let Some(ref sched) = active_guard.sched {
+                            sched.release_single_block(ctx.peer_id_num, &req);
+                        }
                         continue;
                     }
                     13 | 17 => {

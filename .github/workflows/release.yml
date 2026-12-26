@@ -85,15 +85,14 @@ jobs:
       - name: Upload assets and merged checksums
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           cd dist
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release download "$TAG" --pattern "checksums.txt" --output /tmp/old_sums.txt || true
-          else
-            gh release create "$TAG" --title "$TAG (MatriX.153-rs)" --notes "Automated release build."
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GH_REPO" --title "$TAG (MatriX.153-rs)" --notes "Automated release build."
           fi
           chmod +x torrserver-rsx-linux-* torrserver-rsx-darwin-* 2>/dev/null || true
           sha256sum torrserver-rsx-* > checksums.txt
-          gh release upload "$TAG" torrserver-rsx-* checksums.txt --clobber
+          gh release upload "$TAG" --repo "$GH_REPO" torrserver-rsx-* checksums.txt --clobber

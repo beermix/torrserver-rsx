@@ -184,6 +184,8 @@ pub struct BtConfig {
 
     // Reader
     pub responsive_mode: bool,
+    /// Automatically prefetch the head/tail of the next playlist file near EOF.
+    pub preload_next_file: bool,
 
     // Proxy
     pub proxy: Option<ProxyConfig>,
@@ -232,6 +234,7 @@ impl Default for BtConfig {
             enable_lpd: true,
             lpd_ipv6: false,
             responsive_mode: true,
+            preload_next_file: true,
             proxy: None,
             data_path: PathBuf::from("."),
             read_only: false,
@@ -320,6 +323,7 @@ impl BtConfig {
             enable_lpd: sets.enable_lpd,
             lpd_ipv6: sets.lpd_ipv6,
             responsive_mode: sets.responsive_mode,
+            preload_next_file: true,
             proxy,
             data_path: data_path.to_path_buf(),
             read_only: args.rdb,

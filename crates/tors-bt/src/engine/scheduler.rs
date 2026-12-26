@@ -60,6 +60,7 @@ struct PieceDownloadState {
     contributors: HashSet<u64>,
     exclusive_peer: Option<u64>,
     exclusive_last_progress: Option<Instant>,
+    exclusive_since: Option<Instant>,
     blocks: Vec<BlockState>,
 }
 
@@ -120,6 +121,7 @@ impl PieceScheduler {
                 contributors: HashSet::new(),
                 exclusive_peer: None,
                 exclusive_last_progress: None,
+                exclusive_since: None,
                 blocks: vec![initial_block; num_blocks],
             });
         }
@@ -296,6 +298,7 @@ impl PieceScheduler {
             p.contributors.clear();
             p.exclusive_peer = None;
             p.exclusive_last_progress = None;
+            p.exclusive_since = None;
             for b in &mut p.blocks {
                 *b = BlockState::Missing;
             }
@@ -416,12 +419,26 @@ impl PieceScheduler {
                                 now.duration_since(t)
                                     >= Duration::from_secs(PARANOID_OWNER_STALL_SECS)
                             });
-                            if stalled {
-                                // Owner stalled: cleanly reset piece before letting another peer try.
+                            let slow_now = if !stalled
+                                && prio == PiecePriority::Now
+                                && p_state.exclusive_since.is_some_and(|t| {
+                                    now.duration_since(t) >= Duration::from_secs(4)
+                                })
+                            {
+                                let speeds = self.peer_speeds.lock();
+                                let peer_bps = speeds.get(&peer_id).copied().unwrap_or(0.0);
+                                let owner_bps = speeds.get(&owner).copied().unwrap_or(0.0);
+                                peer_bps > 512_000.0 && owner_bps < peer_bps * 0.20
+                            } else {
+                                false
+                            };
+                            if stalled || slow_now {
+                                // Owner stalled or too slow on Now piece: cleanly reset before switching.
                                 p_state.generation = p_state.generation.wrapping_add(1);
                                 p_state.verifying = true;
                                 p_state.exclusive_peer = None;
                                 p_state.exclusive_last_progress = None;
+                                p_state.exclusive_since = None;
                                 p_state.contributors.clear();
                                 for b in &mut p_state.blocks {
                                     *b = BlockState::Missing;
@@ -447,6 +464,7 @@ impl PieceScheduler {
                         }
                         p_state.exclusive_peer = Some(peer_id);
                         p_state.exclusive_last_progress = Some(now);
+                        p_state.exclusive_since = Some(now);
                     }
                 }
 
@@ -583,6 +601,7 @@ impl PieceScheduler {
                 if p.exclusive_peer == Some(peer_id) {
                     p.exclusive_peer = None;
                     p.exclusive_last_progress = None;
+                    p.exclusive_since = None;
                     released = true;
                     if paranoid {
                         p.generation = p.generation.wrapping_add(1);
@@ -722,10 +741,11 @@ impl PieceScheduler {
                     p.verifying = false;
                     p.exclusive_peer = None;
                     p.exclusive_last_progress = None;
+                    p.exclusive_since = None;
                     p.contributors.clear();
                 }
             }
-            {
+            let exited_paranoid = {
                 let mut ps = self.paranoid_state.lock();
                 if ps.active {
                     ps.good_since_fail += 1;
@@ -735,11 +755,24 @@ impl PieceScheduler {
                     if ps.good_since_fail >= PARANOID_EXIT_GOOD_PIECES && quiet_enough {
                         ps.active = false;
                         ps.good_since_fail = 0;
-                        tracing::info!(
-                            "exiting paranoid mode for {} after clean piece streak",
-                            self.meta.info_hash
-                        );
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                }
+            };
+            if exited_paranoid {
+                tracing::info!(
+                    "exiting paranoid mode for {} after clean piece streak",
+                    self.meta.info_hash
+                );
+                let mut guard = self.state.lock();
+                for p in guard.iter_mut() {
+                    p.exclusive_peer = None;
+                    p.exclusive_last_progress = None;
+                    p.exclusive_since = None;
                 }
             }
             self.cache.mark_piece_complete(idx);
@@ -768,6 +801,7 @@ impl PieceScheduler {
                 p.verifying = false;
                 p.exclusive_peer = None;
                 p.exclusive_last_progress = None;
+                p.exclusive_since = None;
                 for b in &mut p.blocks {
                     *b = BlockState::Missing;
                 }
@@ -928,5 +962,103 @@ impl MetadataAssembler {
             st.total_size = None;
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_single_file_torrent_bytes;
+    use crate::config::BtConfig;
+    use crate::link::parse_from_bytes;
+
+    #[test]
+    fn paranoid_exit_clears_exclusive_peer_and_unblocks_piece() {
+        let piece_len = 2 * BLOCK_SIZE;
+        let num_pieces = 8;
+        let mut payload = vec![0u8; piece_len * num_pieces];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xFF) as u8;
+        }
+        let tbytes =
+            build_single_file_torrent_bytes("paranoid_exit.mkv", &payload, piece_len as u32, None);
+        let spec = parse_from_bytes(&tbytes).unwrap();
+        let meta = Arc::new(
+            TorrentMetaInfo::from_info_bytes(spec.info_bytes.unwrap(), Some(spec.info_hash))
+                .unwrap(),
+        );
+        let cfg = BtConfig {
+            cache_size: 4 << 20,
+            ..Default::default()
+        };
+        let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
+        let stats = Arc::new(TorrentStats::default());
+        let sched = PieceScheduler::new(meta, Arc::clone(&cache), Arc::clone(&stats));
+
+        for pid in 0..num_pieces {
+            sched.set_piece_priority(pid, PiecePriority::Normal);
+        }
+        // Trigger paranoid mode with a bad solo piece 0.
+        let zeros = vec![0u8; BLOCK_SIZE];
+        assert_eq!(sched.on_block_received(1, 0, 0, &zeros), None);
+        assert_eq!(sched.on_block_received(1, 0, BLOCK_SIZE as u32, &zeros), None);
+        assert!(sched.is_paranoid());
+
+        // Assign exclusive ownership of piece 7 to peer 10 (simulating a stalled/slow peer).
+        let mut has_only_7 = vec![false; num_pieces];
+        has_only_7[7] = true;
+        let picked = sched.pick_blocks(10, &has_only_7, &HashMap::new(), 2);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(sched.state.lock()[7].exclusive_peer, Some(10));
+
+        // Age `last_fail_at` past the quiet window so completing 6 clean pieces exits paranoid mode.
+        sched.paranoid_state.lock().last_fail_at =
+            Some(Instant::now() - Duration::from_secs(PARANOID_EXIT_QUIET_SECS + 1));
+
+        for pid in 1..=6 {
+            let base = pid * piece_len;
+            assert_eq!(
+                sched.on_block_received(20, pid as u32, 0, &payload[base..base + BLOCK_SIZE]),
+                None
+            );
+            assert_eq!(
+                sched.on_block_received(
+                    20,
+                    pid as u32,
+                    BLOCK_SIZE as u32,
+                    &payload[base + BLOCK_SIZE..base + piece_len]
+                ),
+                Some(pid as u32)
+            );
+        }
+
+        assert!(!sched.is_paranoid(), "should have exited paranoid mode");
+        assert_eq!(
+            sched.state.lock()[7].exclusive_peer,
+            None,
+            "exiting paranoid mode must clear exclusive_peer on incomplete pieces"
+        );
+
+        // Another peer (20) must now be able to complete piece 7 without wasted blocks!
+        let wasted_before = stats.chunks_read_wasted.load(Ordering::Relaxed);
+        let base7 = 7 * piece_len;
+        assert_eq!(
+            sched.on_block_received(20, 7, 0, &payload[base7..base7 + BLOCK_SIZE]),
+            None
+        );
+        assert_eq!(
+            sched.on_block_received(
+                20,
+                7,
+                BLOCK_SIZE as u32,
+                &payload[base7 + BLOCK_SIZE..base7 + piece_len]
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            stats.chunks_read_wasted.load(Ordering::Relaxed),
+            wasted_before,
+            "blocks for piece 7 must not be rejected as wasted after paranoid exit"
+        );
     }
 }

@@ -52,7 +52,7 @@ pub fn is_id_in_file_be(ranges: &[PieceRange], piece_id: usize, piece_length: u6
         let es = (file_end.saturating_sub(keep_bytes) / piece_length) as usize;
         let ee = (file_end / piece_length) as usize;
 
-        if (piece_id >= ss && piece_id < se) || (piece_id > es && piece_id <= ee) {
+        if (piece_id >= ss && piece_id < se) || (piece_id >= es && piece_id <= ee) {
             return true;
         }
     }

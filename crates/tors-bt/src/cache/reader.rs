@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,9 +28,13 @@ fn now_unix() -> i64 {
 pub(crate) struct ReaderShared {
     pub file_offset: u64,
     pub file_length: u64,
+    pub file_id: AtomicI32,
     pub offset: AtomicU64,
+    pub bytes_read: AtomicU64,
     pub readahead: AtomicI64,
+    pub max_end_offset: AtomicU64,
     pub responsive: AtomicBool,
+    pub is_prefetch: AtomicBool,
     pub last_access: AtomicI64,
     pub is_closed: AtomicBool,
     /// Guards `is_use`, `in_flight`, and `parked_pos` (matching Go `Reader.mu`).
@@ -49,9 +53,13 @@ impl ReaderShared {
         Self {
             file_offset,
             file_length,
+            file_id: AtomicI32::new(0),
             offset: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
             readahead: AtomicI64::new(0),
+            max_end_offset: AtomicU64::new(u64::MAX),
             responsive: AtomicBool::new(responsive),
+            is_prefetch: AtomicBool::new(false),
             last_access: AtomicI64::new(now_unix()),
             is_closed: AtomicBool::new(false),
             park_state: Mutex::new(ParkState {
@@ -126,7 +134,14 @@ impl ReaderShared {
     pub fn get_reader_rah_piece(&self, piece_length: u64) -> usize {
         let off = self.offset.load(Ordering::Acquire);
         let rah = self.readahead.load(Ordering::Acquire).max(0) as u64;
-        self.get_piece_num(off.saturating_add(rah).min(self.file_length), piece_length)
+        let max_file_byte = self.file_length.saturating_sub(1);
+        let max_end = self.max_end_offset.load(Ordering::Acquire);
+        let mut target = off.saturating_add(rah).min(max_file_byte);
+        if max_end < self.file_length {
+            let capped = max_end.saturating_sub(1);
+            target = target.min(capped).max(off.min(capped));
+        }
+        self.get_piece_num(target, piece_length)
     }
 
     pub fn get_pieces_range(
@@ -146,7 +161,13 @@ impl ReaderShared {
         let ahead = per_reader.saturating_mul(prc) / 100;
 
         let begin_offset = off.saturating_sub(behind);
-        let end_offset = off.saturating_add(ahead).min(self.file_length);
+        let max_file_byte = self.file_length.saturating_sub(1);
+        let max_end = self.max_end_offset.load(Ordering::Acquire);
+        let mut end_offset = off.saturating_add(ahead).min(max_file_byte);
+        if max_end < self.file_length {
+            let capped = max_end.saturating_sub(1);
+            end_offset = end_offset.min(capped).max(off.min(capped));
+        }
 
         PieceRange {
             start: self.get_piece_num(begin_offset, piece_length),
@@ -218,6 +239,32 @@ impl TorrReader {
 
     pub fn set_responsive(&self, enabled: bool) {
         self.shared.responsive.store(enabled, Ordering::Release);
+    }
+
+    pub fn set_file_id(&self, file_id: i32) {
+        self.shared.file_id.store(file_id, Ordering::Release);
+    }
+
+    pub fn set_prefetch(&self, enabled: bool) {
+        self.shared.is_prefetch.store(enabled, Ordering::Release);
+        self.cache.recompute_priorities();
+    }
+
+    pub fn is_prefetch(&self) -> bool {
+        self.shared.is_prefetch.load(Ordering::Acquire)
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.shared.bytes_read.load(Ordering::Acquire)
+    }
+
+    /// Caps the maximum file offset that this reader will prioritize for readahead/download.
+    /// Pass `u64::MAX` to restore unlimited readahead up to `file_length`.
+    pub fn set_max_end_offset(&self, end_offset: u64) {
+        self.shared
+            .max_end_offset
+            .store(end_offset, Ordering::Release);
+        self.cache.recompute_priorities();
     }
 
     pub fn set_cancellation(&mut self, token: CancellationToken) {
@@ -340,6 +387,7 @@ impl TorrReader {
 
         let new_off = off + (n as u64);
         self.shared.offset.store(new_off, Ordering::Release);
+        self.shared.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
         {
             let mut st = self.shared.park_state.lock();
             st.backend_pos = new_off;

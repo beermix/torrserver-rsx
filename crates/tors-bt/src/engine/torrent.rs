@@ -15,11 +15,11 @@ use librqbit_dht::Dht;
 use librqbit_peer_protocol::Handshake;
 use librqbit_utp::UtpSocketUdp;
 use parking_lot::{Mutex, RwLock};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::{Cache, CacheStorage, TorrReader};
+use crate::cache::{Cache, CacheStorage, PieceRange, TorrReader};
 use crate::config::{BtConfig, DiscResolver};
 use crate::engine::lpd::LpdService;
 use crate::engine::peer::{PeerContext, PeerStream, run_peer_session};
@@ -81,6 +81,12 @@ struct MutableMeta {
     expired_at: Instant,
 }
 
+struct NextPrefetchState {
+    source_file_id: i32,
+    target_file_id: i32,
+    cancel: CancellationToken,
+}
+
 /// An active or DB-backed torrent managed by `BtServer`.
 pub struct Torrent {
     instance_id: u64,
@@ -100,6 +106,7 @@ pub struct Torrent {
     next_peer_id: AtomicU64,
     active_conns: Arc<Mutex<HashSet<SocketAddr>>>,
     banned_ips: Arc<Mutex<HashMap<IpAddr, Instant>>>,
+    next_prefetch: Mutex<Option<NextPrefetchState>>,
     shared: Option<Arc<EngineShared>>,
 }
 
@@ -144,6 +151,7 @@ impl Torrent {
             next_peer_id: AtomicU64::new(1),
             active_conns: Arc::new(Mutex::new(HashSet::new())),
             banned_ips: Arc::new(Mutex::new(HashMap::new())),
+            next_prefetch: Mutex::new(None),
             shared: None,
         })
     }
@@ -197,6 +205,7 @@ impl Torrent {
             next_peer_id: AtomicU64::new(1),
             active_conns: Arc::new(Mutex::new(HashSet::new())),
             banned_ips: Arc::new(Mutex::new(HashMap::new())),
+            next_prefetch: Mutex::new(None),
             shared: Some(Arc::clone(&shared)),
         });
 
@@ -580,7 +589,6 @@ impl Torrent {
 
         if let Some(ref c) = cache {
             st.loaded_size = c.bytes_completed();
-            st.preloaded_bytes = c.live_filled();
         }
 
         if let Some(ref m) = meta {
@@ -711,7 +719,26 @@ impl Torrent {
         let reader = cache
             .new_reader(file.offset, file.length, responsive, Some(on_close))
             .ok_or_else(|| anyhow::anyhow!("cannot create torrent reader"))?;
+        reader.set_file_id(file.api_id);
         reader.set_readahead(16 << 20);
+
+        // Cancel/clear stale next-episode prefetch when switching to the target episode
+        // or jumping to an unrelated file (after the new reader is registered so pieces stay protected).
+        let cancel_old = {
+            let mut pf = self.next_prefetch.lock();
+            if let Some(st) = pf.as_ref()
+                && (st.target_file_id == file.api_id || st.source_file_id != file.api_id)
+            {
+                let old = pf.take();
+                old.map(|o| o.cancel)
+            } else {
+                None
+            }
+        };
+        if let Some(old_cancel) = cancel_old {
+            old_cancel.cancel();
+            cache.clear_prefetch_protected();
+        }
         Ok(reader)
     }
 
@@ -777,6 +804,12 @@ impl Torrent {
                 return None;
             }
             f.preload_size = size;
+            f.preloaded_bytes = self
+                .cache
+                .read()
+                .as_ref()
+                .map(|c| c.live_filled())
+                .unwrap_or(0);
             f.stat = TorrentStat::TorrentPreload;
         }
 
@@ -874,9 +907,10 @@ impl Torrent {
                 r_end.set_responsive(true);
                 r_end.set_readahead(0);
                 r_end.set_cancellation(c_tail.clone());
-                if r_end.seek(SeekFrom::Start(reader_end_start)).await.is_err() {
+                if r_end.seek_sync(SeekFrom::Start(reader_end_start)).is_err() {
                     return;
                 }
+                r_end.set_max_end_offset(reader_end_end);
                 let mut off = reader_end_start;
                 let mut tmp = vec![0u8; 32_768];
                 while off < reader_end_end
@@ -901,6 +935,7 @@ impl Torrent {
                 readahead = 0;
             }
             r_start.set_readahead(readahead);
+            r_start.set_max_end_offset(reader_start_end);
 
             let mut off = 0u64;
             let mut tmp = vec![0u8; 32_768];
@@ -945,6 +980,9 @@ impl Torrent {
             f.stat = TorrentStat::TorrentClosed;
         }
 
+        if let Some(pf) = self.next_prefetch.lock().take() {
+            pf.cancel.cancel();
+        }
         self.closed.cancel();
         self.got_info_notify.notify_waiters();
 
@@ -1337,7 +1375,7 @@ impl Torrent {
         let this = Arc::clone(self);
         let cancel = self.closed.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -1350,12 +1388,12 @@ impl Torrent {
         });
     }
 
-    fn progress_tick(&self) {
+    fn progress_tick(self: &Arc<Self>) {
         let cache = self.cache.read().clone();
         if let Some(ref c) = cache {
             let expired = {
                 let f = self.fields.lock();
-                c.readers_count() == 0
+                c.foreground_readers_count() == 0
                     && f.expired_at <= Instant::now()
                     && matches!(
                         f.stat,
@@ -1376,8 +1414,22 @@ impl Torrent {
                 let dt = now.duration_since(f.last_speed_time).as_secs_f64().max(0.001);
                 let br = self.stats.bytes_read.load(Ordering::Relaxed);
                 let bw = self.stats.bytes_written.load(Ordering::Relaxed);
-                f.download_speed = (br - f.last_bytes_read).max(0) as f64 / dt;
-                f.upload_speed = (bw - f.last_bytes_written).max(0) as f64 / dt;
+                let inst_dl = (br - f.last_bytes_read).max(0) as f64 / dt;
+                let inst_ul = (bw - f.last_bytes_written).max(0) as f64 / dt;
+                f.download_speed = if f.download_speed <= 0.0 {
+                    inst_dl
+                } else if inst_dl == 0.0 && f.download_speed < 1024.0 {
+                    0.0
+                } else {
+                    0.5 * f.download_speed + 0.5 * inst_dl
+                };
+                f.upload_speed = if f.upload_speed <= 0.0 {
+                    inst_ul
+                } else if inst_ul == 0.0 && f.upload_speed < 1024.0 {
+                    0.0
+                } else {
+                    0.5 * f.upload_speed + 0.5 * inst_ul
+                };
                 f.last_bytes_read = br;
                 f.last_bytes_written = bw;
                 f.last_speed_time = now;
@@ -1395,7 +1447,221 @@ impl Torrent {
             && cur_stat != TorrentStat::TorrentPreload
         {
             c.adjust_ra(16 << 20);
+            if cur_stat == TorrentStat::TorrentWorking
+                && self
+                    .shared
+                    .as_ref()
+                    .is_some_and(|s| s.config.preload_next_file)
+            {
+                self.maybe_trigger_next_episode_prefetch(c);
+            }
         }
+    }
+
+    /// Returns the file ID currently being prefetched (or kept protected) for the next episode.
+    pub fn prefetch_target_file_id(&self) -> Option<i32> {
+        self.next_prefetch.lock().as_ref().map(|p| p.target_file_id)
+    }
+
+    fn maybe_trigger_next_episode_prefetch(self: &Arc<Self>, cache: &Arc<Cache>) {
+        let Some(shared) = self.shared.as_ref() else {
+            return;
+        };
+        let Some(meta) = self.meta.read().clone() else {
+            return;
+        };
+        if meta.piece_length == 0 || cache.capacity() < (meta.piece_length as i64) * 2 {
+            return;
+        }
+
+        let mut trigger: Option<(i32, TorrentFileInfo)> = None;
+        for (file_id, off, file_len, bytes_read) in cache.active_foreground_readers_progress() {
+            if file_len == 0 {
+                continue;
+            }
+            if off < (file_len.saturating_mul(85)) / 100 {
+                continue;
+            }
+            // Ignore small tail metadata probes (e.g. MKV/MP4 Cues read right after open at 0:00).
+            let min_read = (file_len / 20).min(1 << 20).max(1);
+            if bytes_read < min_read {
+                continue;
+            }
+            if let Some(next_file) = meta.find_next_playlist_file(file_id) {
+                trigger = Some((file_id, next_file.clone()));
+                break;
+            }
+        }
+        let Some((source_file_id, next_file)) = trigger else {
+            return;
+        };
+        if next_file.length == 0 {
+            return;
+        }
+
+        let child_cancel = {
+            let mut pf = self.next_prefetch.lock();
+            if let Some(existing) = pf.as_ref() {
+                if existing.source_file_id == source_file_id
+                    && existing.target_file_id == next_file.api_id
+                {
+                    return;
+                }
+                existing.cancel.cancel();
+            }
+            let c = self.closed.child_token();
+            *pf = Some(NextPrefetchState {
+                source_file_id,
+                target_file_id: next_file.api_id,
+                cancel: c.clone(),
+            });
+            c
+        };
+
+        let cap = cache.capacity();
+        let cfg_preload_pct = shared.config.preload_cache;
+        let raw_size = if cfg_preload_pct > 0 {
+            ((cap as f64) * (cfg_preload_pct as f64) / 100.0) as i64
+        } else {
+            (cap / 4).min(32 << 20)
+        };
+        // Cap to <= 35% of cache so the currently playing episode keeps >= 65%.
+        let max_budget = (cap * 35 / 100).max(meta.piece_length as i64);
+        let mut size = raw_size.min(max_budget).max(meta.piece_length as i64);
+        if (size as u64) > next_file.length {
+            size = next_file.length as i64;
+        }
+
+        let start_end = meta.piece_length.max(8 << 20);
+        let head_end = if (size as u64) > start_end {
+            (size as u64) - start_end
+        } else {
+            size as u64
+        }
+        .min(next_file.length);
+        let tail_start = next_file.length.saturating_sub(start_end);
+        let tail_end = next_file.length;
+
+        let plen = meta.piece_length;
+        let mut protected = Vec::new();
+        if head_end > 0 {
+            let p_start = (next_file.offset / plen) as usize;
+            let p_end = (next_file.offset.saturating_add(head_end - 1) / plen) as usize;
+            protected.push(PieceRange {
+                start: p_start,
+                end: p_end,
+                file_offset: next_file.offset,
+                file_length: next_file.length,
+            });
+        }
+        if tail_start > head_end && tail_end > tail_start {
+            let p_start = (next_file.offset.saturating_add(tail_start) / plen) as usize;
+            let p_end = (next_file.offset.saturating_add(tail_end - 1) / plen) as usize;
+            protected.push(PieceRange {
+                start: p_start,
+                end: p_end,
+                file_offset: next_file.offset,
+                file_length: next_file.length,
+            });
+        }
+        cache.set_prefetch_protected(protected);
+
+        tracing::info!(
+            "Next-episode prefetch started for {} (file {} -> {}, {} bytes)",
+            self.info_hash,
+            source_file_id,
+            next_file.api_id,
+            size
+        );
+
+        let hash = self.info_hash;
+        let cache_bg = Arc::clone(cache);
+        let target_id = next_file.api_id;
+        tokio::spawn(async move {
+            let work = async {
+                let tail_handle = if tail_start > head_end {
+                    let c_tail = Arc::clone(&cache_bg);
+                    let f_tail = next_file.clone();
+                    let tok = child_cancel.clone();
+                    Some(tokio::spawn(async move {
+                        let Some(mut r_tail) = c_tail.new_prefetch_reader(
+                            f_tail.api_id,
+                            f_tail.offset,
+                            f_tail.length,
+                            tail_start,
+                            tail_end,
+                            true,
+                        ) else {
+                            return;
+                        };
+                        r_tail.set_cancellation(tok.clone());
+                        let mut off = tail_start;
+                        let mut tmp = vec![0u8; 32_768];
+                        while off < tail_end && !tok.is_cancelled() {
+                            match r_tail.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => off += n as u64,
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
+                if head_end > 0
+                    && let Some(mut r_head) = cache_bg.new_prefetch_reader(
+                        next_file.api_id,
+                        next_file.offset,
+                        next_file.length,
+                        0,
+                        head_end,
+                        true,
+                    )
+                {
+                    r_head.set_cancellation(child_cancel.clone());
+                    let mut off = 0u64;
+                    let mut tmp = vec![0u8; 32_768];
+                    while off < head_end && !child_cancel.is_cancelled() {
+                        match r_head.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => off += n as u64,
+                        }
+                    }
+                }
+
+                if let Some(h) = tail_handle {
+                    let _ = h.await;
+                }
+            };
+
+            match tokio::time::timeout(Duration::from_secs(90), work).await {
+                Ok(()) if !child_cancel.is_cancelled() => {
+                    tracing::info!(
+                        "Next-episode prefetch completed for {} (file {} -> {}, {} bytes)",
+                        hash,
+                        source_file_id,
+                        target_id,
+                        size
+                    );
+                }
+                Ok(()) => {
+                    tracing::debug!(
+                        "Next-episode prefetch cancelled for {} (file {} -> {})",
+                        hash,
+                        source_file_id,
+                        target_id
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "Next-episode prefetch timed out for {} (file {} -> {})",
+                        hash,
+                        source_file_id,
+                        target_id
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -1470,6 +1736,9 @@ impl Drop for PreloadGuard {
         self.cancel.cancel();
         {
             let mut f = self.torr.fields.lock();
+            if let Some(ref c) = *self.torr.cache.read() {
+                f.preloaded_bytes = c.live_filled();
+            }
             if f.stat == TorrentStat::TorrentPreload {
                 f.stat = TorrentStat::TorrentWorking;
             }

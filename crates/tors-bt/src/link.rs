@@ -377,6 +377,75 @@ impl TorrentMetaInfo {
                 })
             })
     }
+
+    /// Finds the next playable media file of the same category (video or audio)
+    /// after `current_file_id` in sorted playlist order, skipping subtitles/extras/samples.
+    pub fn find_next_playlist_file(&self, current_file_id: i32) -> Option<&TorrentFileInfo> {
+        find_next_playlist_file(&self.sorted_files, current_file_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaCategory {
+    Video,
+    Audio,
+}
+
+fn media_category(path: &str) -> Option<MediaCategory> {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mkv" | "mp4" | "m4v" | "avi" | "ts" | "m2ts" | "mts" | "mov" | "webm" | "vob" | "mpg"
+        | "mpeg" | "wmv" | "flv" | "asf" | "ogv" | "3gp" | "divx" => Some(MediaCategory::Video),
+        "mp3" | "flac" | "aac" | "m4a" | "mka" | "ogg" | "oga" | "opus" | "wav" | "ac3"
+        | "eac3" | "dts" | "wma" => Some(MediaCategory::Audio),
+        _ => None,
+    }
+}
+
+fn is_sample_like(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.split(['/', '\\']).any(|seg| {
+        if seg == "sample" || seg == "samples" {
+            return true;
+        }
+        let stem = seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(seg);
+        stem == "sample"
+            || stem.starts_with("sample-")
+            || stem.starts_with("sample_")
+            || stem.starts_with("sample.")
+            || stem.ends_with("-sample")
+            || stem.ends_with("_sample")
+            || stem.ends_with(".sample")
+    })
+}
+
+/// Finds the next playable media file of the same category (video or audio)
+/// after `current_file_id` in sorted playlist order, skipping non-media files and samples.
+pub fn find_next_playlist_file(
+    files: &[TorrentFileInfo],
+    current_file_id: i32,
+) -> Option<&TorrentFileInfo> {
+    let pos = files.iter().position(|f| f.api_id == current_file_id)?;
+    let current = &files[pos];
+    let cat = media_category(&current.path)?;
+
+    for candidate in &files[pos + 1..] {
+        if media_category(&candidate.path) != Some(cat) {
+            continue;
+        }
+        if current.length >= (10 << 20)
+            && is_sample_like(&candidate.path)
+            && candidate.length.saturating_mul(10) < current.length
+        {
+            continue;
+        }
+        return Some(candidate);
+    }
+    None
 }
 
 /// Parses a full `.torrent` file from bytes into a `TorrentSpec`.

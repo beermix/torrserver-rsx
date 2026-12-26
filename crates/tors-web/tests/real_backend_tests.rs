@@ -653,3 +653,192 @@ async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
     backend.shutdown();
     store.close();
 }
+
+fn build_multi_file_torrent_bytes_local(
+    name: &str,
+    files: &[(&str, &[u8])],
+    piece_length: u32,
+) -> Vec<u8> {
+    use sha1::{Digest, Sha1};
+
+    let mut concat = Vec::new();
+    for (_, data) in files {
+        concat.extend_from_slice(data);
+    }
+    let mut pieces = Vec::new();
+    for chunk in concat.chunks(piece_length as usize) {
+        pieces.extend_from_slice(&Sha1::digest(chunk));
+    }
+
+    let mut info = Vec::new();
+    info.push(b'd');
+    info.extend_from_slice(b"5:filesl");
+    for (path, data) in files {
+        info.push(b'd');
+        info.extend_from_slice(format!("6:lengthi{}e", data.len()).as_bytes());
+        info.extend_from_slice(b"4:pathl");
+        for seg in path.split('/') {
+            info.extend_from_slice(format!("{}:{seg}", seg.len()).as_bytes());
+        }
+        info.extend_from_slice(b"ee");
+    }
+    info.push(b'e');
+    info.extend_from_slice(format!("4:name{}:{name}", name.len()).as_bytes());
+    info.extend_from_slice(format!("12:piece lengthi{piece_length}e").as_bytes());
+    info.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
+    info.extend_from_slice(&pieces);
+    info.push(b'e');
+
+    let mut torrent = Vec::new();
+    torrent.extend_from_slice(b"d4:info");
+    torrent.extend_from_slice(&info);
+    torrent.push(b'e');
+    torrent
+}
+
+#[tokio::test]
+async fn test_http_next_episode_prefetch_instant_switch() {
+    let piece_len = 64 * 1024;
+    let ep1 = vec![0x11u8; piece_len * 8];
+    let ep2 = (0..piece_len * 6).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect::<Vec<_>>();
+    let mut full_payload = Vec::new();
+    full_payload.extend_from_slice(&ep1);
+    full_payload.extend_from_slice(&ep2);
+    let full_payload = Arc::new(full_payload);
+
+    let tbytes = build_multi_file_torrent_bytes_local(
+        "Show",
+        &[("Ep01.mkv", &ep1), ("Ep02.mkv", &ep2)],
+        piece_len as u32,
+    );
+    let spec = tors_bt::parse_from_bytes(&tbytes).unwrap();
+    let hash = spec.info_hash.to_hex();
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let seeder_addr = spawn_simple_seeder(
+        spec.info_hash,
+        Arc::clone(&full_payload),
+        piece_len,
+        Duration::ZERO,
+        cancel.clone(),
+    )
+    .await;
+
+    let dir = TempDir::new("http_next_ep");
+    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let mut sets = store.btsets();
+    sets.cache_size = 8 * 1024 * 1024;
+    sets.preload_cache = 25;
+    sets.disable_dht = true;
+    sets.disable_utp = true;
+    sets.disable_upnp = true;
+    sets.enable_lpd = false;
+    sets.enable_bonjour = false;
+    sets.enable_dlna = false;
+    sets.retrackers_mode = 2;
+    store.set_btsets(sets);
+
+    let cfg = ServerConfig {
+        path: dir.0.clone(),
+        port: "0".into(),
+        ssl: false,
+        ..Default::default()
+    };
+    let args = ExecArgs {
+        path: dir.0.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let backend = RealBackend::start(cfg.clone(), store.clone(), args)
+        .await
+        .unwrap();
+    let state = AppState::new(cfg, backend.clone());
+    let app = build_router(state);
+
+    let tpath = dir.0.join("show.torrent");
+    std::fs::write(&tpath, &tbytes).unwrap();
+    backend.add_torrent_file(&tpath).await.unwrap();
+    let torr = backend.bt.get_torrent(&hash).unwrap();
+    torr.add_peers([seeder_addr]);
+
+    // Stream Ep01 (index=1) and keep response open past 85% so watchdog sees foreground reader.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/stream/Ep01.mkv?link={hash}&index=1&play"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let target_read = (ep1.len() * 90) / 100;
+    let mut read_total = 0usize;
+    while read_total < target_read {
+        let frame = body.frame().await.unwrap().unwrap();
+        if let Ok(data) = frame.into_data() {
+            read_total += data.len();
+        }
+    }
+
+    // Wait for automatic next-episode prefetch of Ep02 (file_id=2) to complete while Ep01 is open.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if torr.prefetch_target_file_id() == Some(2) {
+            let cs = torr.cache_state().unwrap();
+            let ep2_start_piece = (ep1.len() / piece_len) as i32;
+            let ep2_end_piece = ((full_payload.len() - 1) / piece_len) as i32;
+            let all_ep2_done = (ep2_start_piece..=ep2_end_piece)
+                .all(|pid| cs.pieces.get(&pid).is_some_and(|p| p.completed));
+            if all_ep2_done {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for HTTP next-episode prefetch of Ep02"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    drop(body);
+
+    // Switch to Ep02: preload must be instant (< 250ms) and Range 206 must return exact bytes.
+    let t0 = tokio::time::Instant::now();
+    let preload_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/stream/Ep02.mkv?link={hash}&index=2&preload"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let preload_elapsed = t0.elapsed();
+    assert_eq!(preload_resp.status(), StatusCode::OK);
+    assert!(
+        preload_elapsed < Duration::from_millis(250),
+        "Ep02 preload was not instant: {preload_elapsed:?}"
+    );
+
+    let r_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/stream/Ep02.mkv?link={hash}&index=2&play"))
+                .header(header::RANGE, "bytes=0-4095")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let r_bytes = r_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&r_bytes[..], &ep2[..4096]);
+
+    cancel.cancel();
+    backend.shutdown();
+    store.close();
+}

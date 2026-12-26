@@ -364,3 +364,35 @@ fn solo_bad_peer_banned_and_paranoid_resets_mixed_contributors() {
     );
     assert!(!sched.is_peer_banned(88));
 }
+
+#[test]
+fn preload_reader_max_end_offset_limits_prioritized_pieces() {
+    let piece_len: u64 = 8 * 1024 * 1024;
+    let total_len: u64 = 60 * piece_len;
+    let cfg = BtConfig {
+        cache_size: 500 * 1024 * 1024,
+        reader_read_ahead: 95,
+        connections_limit: 180,
+        ..Default::default()
+    };
+    let cache = Cache::new(InfoHash([0xAB; 20]), piece_len, total_len, &cfg);
+    let reader = cache.new_reader(0, total_len, true, None).unwrap();
+    reader.set_readahead((piece_len * 4) as i64);
+    reader.set_max_end_offset(23_068_672); // ~22 MiB -> pieces 0, 1, 2 only
+
+    for pid in 0..=2 {
+        let prio = cache.get_piece(pid).unwrap().priority();
+        assert!(
+            prio > PiecePriority::None.as_i32(),
+            "expected piece {pid} to be prioritized, got {prio}"
+        );
+    }
+    for pid in 3..60 {
+        let prio = cache.get_piece(pid).unwrap().priority();
+        assert_eq!(
+            prio,
+            PiecePriority::None.as_i32(),
+            "expected piece {pid} to stay unprioritized outside max_end_offset, got {prio}"
+        );
+    }
+}

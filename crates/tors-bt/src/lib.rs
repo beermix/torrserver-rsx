@@ -23,7 +23,8 @@ pub use engine::{
 };
 pub use link::{
     InfoHash, TorrentFileInfo, TorrentMetaInfo, TorrentSpec, build_single_file_torrent_bytes,
-    open_torrent_file, parse_from_bytes, parse_link, parse_magnet, parse_torrs_hash,
+    find_next_playlist_file, open_torrent_file, parse_from_bytes, parse_link, parse_magnet,
+    parse_torrs_hash,
 };
 pub use state::{
     CacheState, ItemState, PiecePriority, ReaderState, TorrentFileStat, TorrentStat, TorrentStatus,
