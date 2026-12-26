@@ -351,28 +351,17 @@ impl Piece {
 
     /// Returns how many contiguous bytes starting at `off` are ready to be read.
     ///
-    /// - If `complete` is true, returns `piece_len - off`.
-    /// - Otherwise, if `responsive` is true, returns the contiguous length of received 16 KiB
-    ///   blocks starting at `off`.
-    /// - Otherwise returns 0.
-    pub fn available_bytes_at(&self, off: usize, responsive: bool) -> usize {
+    /// Always requires `complete == true` (SHA-1 verified) so streaming players and
+    /// `preload()` never receive corrupt/zero blocks from bad peers before verification.
+    pub fn available_bytes_at(&self, off: usize, _responsive: bool) -> usize {
         if off >= self.piece_len {
             return 0;
         }
         if self.complete.load(Ordering::Acquire) {
-            return self.piece_len - off;
+            self.piece_len - off
+        } else {
+            0
         }
-        if !responsive {
-            return 0;
-        }
-        let blocks = self.blocks_received.read();
-        let mut blk = off / BLOCK_SIZE;
-        let mut avail_end = off;
-        while blk < blocks.len() && blocks[blk] {
-            avail_end = ((blk + 1) * BLOCK_SIZE).min(self.piece_len);
-            blk += 1;
-        }
-        avail_end.saturating_sub(off)
     }
 
     pub fn all_blocks_received(&self) -> bool {
@@ -395,14 +384,21 @@ impl Piece {
     }
 
     pub fn release(&self) -> i64 {
+        let old_size = self.release_keep_priority();
+        self.priority
+            .store(PiecePriority::None.as_i32(), Ordering::Release);
+        old_size
+    }
+
+    /// Releases piece data and block flags without clearing its scheduling priority
+    /// (used when re-downloading a piece after a SHA-1 mismatch or paranoid reset).
+    pub fn release_keep_priority(&self) -> i64 {
         match &self.backend {
             PieceBackend::Mem(m) => m.release(),
             PieceBackend::Disk(d) => d.release(),
         }
         let old_size = self.size.swap(0, Ordering::AcqRel);
         self.complete.store(false, Ordering::Release);
-        self.priority
-            .store(PiecePriority::None.as_i32(), Ordering::Release);
         for b in self.blocks_received.write().iter_mut() {
             *b = false;
         }

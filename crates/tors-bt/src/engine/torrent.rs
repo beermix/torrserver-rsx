@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -99,6 +99,7 @@ pub struct Torrent {
     half_open_sem: Arc<Semaphore>,
     next_peer_id: AtomicU64,
     active_conns: Arc<Mutex<HashSet<SocketAddr>>>,
+    banned_ips: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     shared: Option<Arc<EngineShared>>,
 }
 
@@ -142,6 +143,7 @@ impl Torrent {
             half_open_sem: Arc::new(Semaphore::new(1)),
             next_peer_id: AtomicU64::new(1),
             active_conns: Arc::new(Mutex::new(HashSet::new())),
+            banned_ips: Arc::new(Mutex::new(HashMap::new())),
             shared: None,
         })
     }
@@ -194,6 +196,7 @@ impl Torrent {
             )),
             next_peer_id: AtomicU64::new(1),
             active_conns: Arc::new(Mutex::new(HashSet::new())),
+            banned_ips: Arc::new(Mutex::new(HashMap::new())),
             shared: Some(Arc::clone(&shared)),
         });
 
@@ -312,6 +315,22 @@ impl Torrent {
         }
     }
 
+    pub fn ban_ip(&self, ip: IpAddr, dur: Duration) {
+        self.banned_ips.lock().insert(ip, Instant::now() + dur);
+    }
+
+    pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut guard = self.banned_ips.lock();
+        if let Some(&until) = guard.get(&ip) {
+            if until > now {
+                return true;
+            }
+            guard.remove(&ip);
+        }
+        false
+    }
+
     /// Accepts an already-handshaken incoming peer stream from `BtServer`.
     pub(crate) fn handle_incoming_peer(
         self: &Arc<Self>,
@@ -319,7 +338,7 @@ impl Torrent {
         remote_addr: SocketAddr,
         peer_hs: Handshake,
     ) {
-        if self.is_closed() {
+        if self.is_closed() || self.is_ip_banned(remote_addr.ip()) {
             return;
         }
         let Some(ref shared) = self.shared else {
@@ -379,6 +398,12 @@ impl Torrent {
                 Arc::clone(&cache),
                 Arc::clone(&self.stats),
             );
+            let weak_self = Arc::downgrade(self);
+            sched.set_ban_hook(Arc::new(move |ip| {
+                if let Some(t) = weak_self.upgrade() {
+                    t.ban_ip(ip, Duration::from_secs(1800));
+                }
+            }));
             *self.cache.write() = Some(cache);
             *self.scheduler.write() = Some(sched);
         }
@@ -1038,7 +1063,7 @@ impl Torrent {
                                     && (msg.contains("early eof")
                                         || msg.contains("reset")
                                         || msg.contains("broken pipe"));
-                                if !force_enc && eof_before_data {
+                                if !force_enc && eof_before_data && !t2.is_ip_banned(addr.ip()) {
                                     // Retry once with BEP 8 MSE/PE for seeders requiring encryption.
                                     let mut mse_ok = false;
                                     if let Ok(raw2) = connect_peer_transport(addr, &s2).await
@@ -1102,7 +1127,7 @@ impl Torrent {
                         drop(global_permit);
                         break;
                     };
-                    if this.active_conns.lock().contains(&addr) {
+                    if this.active_conns.lock().contains(&addr) || this.is_ip_banned(addr.ip()) {
                         drop(tor_permit);
                         drop(global_permit);
                         continue;
@@ -1129,6 +1154,7 @@ impl Torrent {
                         let now = Instant::now();
                         seen_recent.clear();
                         failed_until.lock().retain(|_, exp| *exp > now);
+                        this.banned_ips.lock().retain(|_, exp| *exp > now);
                     }
                     _ = dial_notify.notified(), if !pending_queue.is_empty() => {
                         try_drain(&mut pending_queue);
@@ -1144,7 +1170,9 @@ impl Torrent {
                         if !shared.config.enable_ipv6 && addr.is_ipv6() {
                             continue;
                         }
-                        if shared.blocklist.is_blocked(addr.ip()) {
+                        if shared.blocklist.is_blocked(addr.ip())
+                            || this.is_ip_banned(addr.ip())
+                        {
                             continue;
                         }
                         if let Some(exp) = failed_until.lock().get(&addr)

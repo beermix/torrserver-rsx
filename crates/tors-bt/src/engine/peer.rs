@@ -234,14 +234,19 @@ pub async fn run_peer_session(
             }
             if let Some(ref s) = self.sched {
                 s.release_peer_inflight(self.peer_id_num);
+                s.unregister_peer(self.peer_id_num);
             }
         }
     }
 
+    let initial_sched = (ctx.get_scheduler)();
+    if let Some(ref s) = initial_sched {
+        s.register_peer(ctx.peer_id_num, remote_addr);
+    }
     let mut active_guard = ActiveGuard {
         stats: Arc::clone(&ctx.stats),
         was_seeder: false,
-        sched: (ctx.get_scheduler)(),
+        sched: initial_sched,
         peer_id_num: ctx.peer_id_num,
     };
 
@@ -316,7 +321,16 @@ pub async fn run_peer_session(
                 }
             }
             update_seeder_flag(&peer_has, &mut active_guard);
+            sched.register_peer(ctx.peer_id_num, remote_addr);
             active_guard.sched = Some(sched);
+        }
+
+        if active_guard
+            .sched
+            .as_ref()
+            .is_some_and(|s| s.is_peer_banned(ctx.peer_id_num))
+        {
+            return Ok(());
         }
 
         // Request BEP 9 metadata pieces if we still lack metadata and peer supports ut_metadata.
@@ -594,15 +608,28 @@ pub async fn run_peer_session(
                         });
                         if let Some(ref sched) = active_guard.sched {
                             let completed = if b1.is_empty() {
-                                sched.on_block_received(piece.index, piece.begin, b0)
+                                sched.on_block_received(
+                                    ctx.peer_id_num,
+                                    piece.index,
+                                    piece.begin,
+                                    b0,
+                                )
                             } else {
                                 let mut combined = Vec::with_capacity(total_data_len);
                                 combined.extend_from_slice(b0);
                                 combined.extend_from_slice(b1);
-                                sched.on_block_received(piece.index, piece.begin, &combined)
+                                sched.on_block_received(
+                                    ctx.peer_id_num,
+                                    piece.index,
+                                    piece.begin,
+                                    &combined,
+                                )
                             };
                             if let Some(done_idx) = completed {
                                 let _ = ctx.have_tx.send(done_idx);
+                            }
+                            if sched.is_peer_banned(ctx.peer_id_num) {
+                                return Ok(());
                             }
                         }
                     }

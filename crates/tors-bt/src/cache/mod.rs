@@ -295,6 +295,20 @@ impl Cache {
         }
     }
 
+    /// Releases a piece's backing buffer while keeping its current scheduling priority.
+    pub fn release_piece_keep_priority(&self, piece_id: usize) {
+        if let Some(piece) = self.get_piece(piece_id) {
+            let released = piece.release_keep_priority();
+            if released > 0 {
+                let _ = self
+                    .live_filled
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some((cur - released).max(0))
+                    });
+            }
+        }
+    }
+
     pub fn bytes_completed(&self) -> i64 {
         let Some(pieces) = self.pieces_snapshot() else {
             return 0;
