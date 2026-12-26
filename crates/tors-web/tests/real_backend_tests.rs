@@ -2,7 +2,9 @@
 //! `SettingsStore` + `BtServer` + `RealDiscResolver` + `RealBackend` + Axum router.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
@@ -272,5 +274,382 @@ fn test_real_disc_resolver_cache_and_invalidate() {
     assert!(resolver.cached_file_stats(hash, &[], false).is_none());
     resolver.invalidate(hash);
     assert!(resolver.get_plan(hash).is_none());
+    store.close();
+}
+
+async fn spawn_simple_seeder(
+    info_hash: tors_bt::InfoHash,
+    payload: Arc<Vec<u8>>,
+    piece_len: usize,
+    block_delay: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = listener.accept() => {
+                    let Ok((mut s, _)) = res else { return };
+                    let pl = Arc::clone(&payload);
+                    let c = cancel.clone();
+                    tokio::spawn(async move {
+                        let mut hs = [0u8; 68];
+                        if s.read_exact(&mut hs).await.is_err() { return; }
+                        let mut out = [0u8; 68];
+                        out[0] = 19;
+                        out[1..20].copy_from_slice(b"BitTorrent protocol");
+                        out[28..48].copy_from_slice(&info_hash.0);
+                        out[48..68].copy_from_slice(b"-TSWEBT-000000000001");
+                        let _ = s.write_all(&out).await;
+
+                        // Full bitfield (msg_id = 5)
+                        let pc = pl.len().div_ceil(piece_len);
+                        let mut bf = vec![0u8; pc.div_ceil(8)];
+                        for i in 0..pc { bf[i / 8] |= 1 << (7 - (i % 8)); }
+                        let bf_len = (1 + bf.len()) as u32;
+                        let _ = s.write_all(&bf_len.to_be_bytes()).await;
+                        let _ = s.write_all(&[5u8]).await;
+                        let _ = s.write_all(&bf).await;
+
+                        // Unchoke (msg_id = 1)
+                        let _ = s.write_all(&1u32.to_be_bytes()).await;
+                        let _ = s.write_all(&[1u8]).await;
+                        let _ = s.flush().await;
+
+                        let mut fbuf = Vec::new();
+                        loop {
+                            let mut lb = [0u8; 4];
+                            tokio::select! {
+                                _ = c.cancelled() => return,
+                                r = s.read_exact(&mut lb) => { if r.is_err() { return; } }
+                            }
+                            let len = u32::from_be_bytes(lb) as usize;
+                            if len == 0 { continue; }
+                            fbuf.resize(len, 0);
+                            if s.read_exact(&mut fbuf).await.is_err() { return; }
+                            if fbuf[0] == 6 && fbuf.len() == 13 {
+                                let idx = u32::from_be_bytes(fbuf[1..5].try_into().unwrap());
+                                let begin = u32::from_be_bytes(fbuf[5..9].try_into().unwrap());
+                                let req_len = u32::from_be_bytes(fbuf[9..13].try_into().unwrap());
+                                if !block_delay.is_zero() {
+                                    tokio::time::sleep(block_delay).await;
+                                }
+                                let start = (idx as usize) * piece_len + (begin as usize);
+                                let end = (start + req_len as usize).min(pl.len());
+                                if start < end {
+                                    let slice = &pl[start..end];
+                                    let msg_len = (9 + slice.len()) as u32;
+                                    let _ = s.write_all(&msg_len.to_be_bytes()).await;
+                                    let _ = s.write_all(&[7u8]).await;
+                                    let _ = s.write_all(&idx.to_be_bytes()).await;
+                                    let _ = s.write_all(&begin.to_be_bytes()).await;
+                                    let _ = s.write_all(slice).await;
+                                    let _ = s.flush().await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn stream_preload_blocks_and_stat_returns_fresh_telemetry() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let dir = TempDir::new("stream_preload");
+    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let mut sets = store.btsets();
+    sets.cache_size = 512 * 1024;
+    sets.preload_cache = 100;
+    sets.disable_dht = true;
+    sets.disable_utp = true;
+    sets.disable_upnp = true;
+    sets.enable_lpd = false;
+    sets.enable_bonjour = false;
+    sets.enable_dlna = false;
+    sets.retrackers_mode = 2;
+    store.set_btsets(sets);
+
+    let cfg = ServerConfig {
+        path: dir.0.clone(),
+        port: "0".into(),
+        ssl: false,
+        ..Default::default()
+    };
+    let args = ExecArgs {
+        path: dir.0.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let backend = RealBackend::start(cfg.clone(), store.clone(), args)
+        .await
+        .unwrap();
+    let app = build_router(AppState::new(cfg, backend.clone()));
+
+    let piece_len = 64 * 1024usize;
+    let payload = Arc::new(vec![0x33u8; 512 * 1024]);
+    let tbytes = build_single_file_torrent_bytes("lampa_movie.mkv", &payload, piece_len as u32, None);
+    let spec = tors_bt::parse_from_bytes(&tbytes).unwrap();
+    let hash = spec.info_hash.to_hex();
+    let seeder = spawn_simple_seeder(
+        spec.info_hash,
+        Arc::clone(&payload),
+        piece_len,
+        Duration::from_millis(25),
+        cancel.clone(),
+    )
+    .await;
+
+    let tpath = dir.0.join("lampa_movie.torrent");
+    std::fs::write(&tpath, &tbytes).unwrap();
+    backend.add_torrent_file(&tpath).await.unwrap();
+    backend.bt.get_torrent(&hash).unwrap().add_peers([seeder]);
+
+    // Poll POST /torrents {"action":"get"} concurrently while /stream?...&preload&stat runs
+    let saw_preload_stat = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_preload_stat);
+    let app_poll = app.clone();
+    let hash_poll = hash.clone();
+    let poll_cancel = cancel.clone();
+    let poller = tokio::spawn(async move {
+        while !poll_cancel.is_cancelled() {
+            let (s, v) = read_json(
+                app_poll
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/torrents")
+                            .body(Body::from(format!(r#"{{"action":"get","hash":"{hash_poll}"}}"#)))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if s == StatusCode::OK && v["stat"] == 2 {
+                flag.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    let (status, st) = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri(format!("/stream/lampa_movie.mkv?link={hash}&index=1&preload&stat"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    cancel.cancel();
+    let _ = poller.await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(elapsed >= Duration::from_millis(400), "preload returned immediately: {elapsed:?}");
+    assert!(saw_preload_stat.load(Ordering::SeqCst), "never observed stat==2 during preload");
+    assert!(st["preloaded_bytes"].as_i64().unwrap_or(0) > 0, "fresh stat missing preloaded_bytes: {st}");
+    assert!(st["preload_size"].as_i64().unwrap_or(0) > 0, "fresh stat missing preload_size: {st}");
+    assert_eq!(st["stat"], 3, "should return to TorrentWorking after preload");
+
+    backend.shutdown();
+    store.close();
+}
+
+#[tokio::test]
+async fn torrent_disconnect_timeout_closes_idle_stream_torrent() {
+    let dir = TempDir::new("idle_timeout");
+    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let mut sets = store.btsets();
+    sets.torrent_disconnect_timeout = 2;
+    sets.disable_dht = true;
+    sets.disable_utp = true;
+    sets.disable_upnp = true;
+    sets.enable_lpd = false;
+    sets.enable_bonjour = false;
+    sets.enable_dlna = false;
+    sets.retrackers_mode = 2;
+    store.set_btsets(sets);
+
+    let cfg = ServerConfig {
+        path: dir.0.clone(),
+        port: "0".into(),
+        ssl: false,
+        ..Default::default()
+    };
+    let args = ExecArgs {
+        path: dir.0.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let backend = RealBackend::start(cfg.clone(), store.clone(), args)
+        .await
+        .unwrap();
+    let app = build_router(AppState::new(cfg, backend.clone()));
+
+    let tbytes = build_single_file_torrent_bytes("idle.mkv", &vec![0x11u8; 32 * 1024], 16 * 1024, None);
+    let spec = tors_bt::parse_from_bytes(&tbytes).unwrap();
+    let hash = spec.info_hash.to_hex();
+    let tpath = dir.0.join("idle.torrent");
+    std::fs::write(&tpath, &tbytes).unwrap();
+    backend.add_torrent_file(&tpath).await.unwrap();
+
+    // Hit /stream?...&stat (which calls wait_got_info -> got_info_timeout -> TorrentWorking)
+    let (status, st) = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri(format!("/stream/idle.mkv?link={hash}&stat"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(st["stat"], 3, "stream?stat must transition torrent to TorrentWorking");
+
+    // Wait past TorrentDisconnectTimeout=2s + watchdog tick
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        backend.bt.cache_state(&hash).is_none(),
+        "idle torrent cache should be evicted after TorrentDisconnectTimeout"
+    );
+
+    backend.shutdown();
+    store.close();
+}
+
+#[tokio::test]
+async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let dir = TempDir::new("vdisc_preload");
+    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let mut sets = store.btsets();
+    sets.cache_size = 512 * 1024;
+    sets.preload_cache = 100;
+    sets.enable_virtual_discs = true;
+    sets.show_raw_disc_files = false;
+    sets.disable_dht = true;
+    sets.disable_utp = true;
+    sets.disable_upnp = true;
+    sets.enable_lpd = false;
+    sets.enable_bonjour = false;
+    sets.enable_dlna = false;
+    sets.retrackers_mode = 2;
+    store.set_btsets(sets);
+
+    // Build a minimal valid synthetic BDMV torrent (00001.m2ts with 192B packets synced on 0x47)
+    let mut m2ts = vec![0u8; 192 * 2500]; // 480 KB
+    for i in 0..2500 {
+        m2ts[i * 192 + 4] = 0x47;
+    }
+    let piece_len = 64 * 1024usize;
+    let payload = Arc::new(m2ts);
+    let tbytes = build_single_file_torrent_bytes("00001.m2ts", &payload, piece_len as u32, None);
+    let spec = tors_bt::parse_from_bytes(&tbytes).unwrap();
+    let hash = spec.info_hash.to_hex();
+
+    // Seed a valid DiscPlan directly into DiscCache pointing at `00001.m2ts`
+    let plan = tors_disc::DiscPlan {
+        version: tors_disc::CURRENT_SCHEMA_VERSION,
+        info_hash: hash.clone(),
+        kind: tors_disc::DiscKind::Bdmv,
+        screen_pass: false,
+        hidden_prefixes: Vec::new(),
+        raw_hidden_count: 0,
+        entries: vec![tors_disc::VirtualEntry {
+            id: tors_disc::ID_BASE_BDMV + 1,
+            path: "[BDMV] 00001 (1m).ts".to_string(),
+            length: (2500 * 188) as i64,
+            duration_ms: 60_000,
+            duration_sec: 60.0,
+            mode: tors_disc::StreamMode::TsRebase,
+            source_ref: "00001.mpls".to_string(),
+            title_hint: None,
+            screen_pass: false,
+            segs: vec![tors_disc::ClipSegment {
+                extents: vec![tors_disc::ByteExtent {
+                    file_path: "00001.m2ts".to_string(),
+                    offset: 0,
+                    length: payload.len() as u64,
+                }],
+                clip_start_byte: 0,
+                clip_byte_len: payload.len() as u64,
+                in_time_45k: 0,
+                out_time_45k: 45_000 * 60,
+                conn_condition: 0,
+                timeline_start_90k: 0,
+            }],
+        }],
+    };
+    store.set_disc_cache(&hash, &tors_disc::serialize_disc_plan(&plan).unwrap());
+
+    let seeder = spawn_simple_seeder(
+        spec.info_hash,
+        Arc::clone(&payload),
+        piece_len,
+        Duration::from_millis(20),
+        cancel.clone(),
+    )
+    .await;
+
+    let cfg = ServerConfig {
+        path: dir.0.clone(),
+        port: "0".into(),
+        ssl: false,
+        ..Default::default()
+    };
+    let args = ExecArgs {
+        path: dir.0.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let backend = RealBackend::start(cfg.clone(), store.clone(), args)
+        .await
+        .unwrap();
+    let tpath = dir.0.join("bdmv.torrent");
+    std::fs::write(&tpath, &tbytes).unwrap();
+    backend.add_torrent_file(&tpath).await.unwrap();
+    backend.bt.get_torrent(&hash).unwrap().add_peers([seeder]);
+
+    let saw_preload = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_preload);
+    let bt_poll = Arc::clone(&backend.bt);
+    let h_poll = hash.clone();
+    let pc = cancel.clone();
+    let poller = tokio::spawn(async move {
+        while !pc.is_cancelled() {
+            if let Some(t) = bt_poll.get_torrent(&h_poll)
+                && t.stat() == tors_bt::TorrentStat::TorrentPreload
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    use tors_web::WebBackend;
+    backend.preload(&hash, tors_disc::ID_BASE_BDMV + 1).await.unwrap();
+    cancel.cancel();
+    let _ = poller.await;
+
+    let st = backend.get_torrent(&hash).unwrap();
+    assert!(saw_preload.load(Ordering::SeqCst), "virtual disc preload must enter TorrentPreload");
+    assert!(st.preload_size > 0, "virtual disc preload must set preload_size");
+    assert!(st.preloaded_bytes > 0, "virtual disc preload must buffer bytes");
+    assert_eq!(st.stat, 3);
+
+    backend.shutdown();
     store.close();
 }

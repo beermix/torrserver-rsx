@@ -30,7 +30,7 @@ pub use stream_buffer::BufferedStreamReader;
 
 use reader::{ReaderShared, update_max_atomic};
 
-type PriorityCallback = Arc<dyn Fn(usize, PiecePriority) + Send + Sync>;
+type PriorityCallback = Arc<dyn Fn(usize, PiecePriority, usize) + Send + Sync>;
 type EvictCallback = Arc<dyn Fn(usize) + Send + Sync>;
 
 /// Per-torrent sliding-window RAM/disk cache.
@@ -39,6 +39,8 @@ pub struct Cache {
     capacity: AtomicI64,
     /// Eviction accounting: sum of piece `mem_cost()` (allocated RAM buffers in RAM mode).
     filled: AtomicI64,
+    /// Live logical bytes currently stored across all pieces (matches Go `CacheState.Filled`).
+    live_filled: AtomicI64,
     piece_length: u64,
     piece_count: usize,
     total_length: u64,
@@ -92,6 +94,7 @@ impl Cache {
         };
 
         let mut pieces = Vec::with_capacity(piece_count);
+        let mut initial_live_filled = 0i64;
         for id in 0..piece_count {
             let p_len = if id + 1 == piece_count {
                 let rem = total_length % piece_length;
@@ -109,6 +112,7 @@ impl Cache {
             } else {
                 Piece::new_mem(id, p_len)
             };
+            initial_live_filled += piece.size();
             pieces.push(Arc::new(piece));
         }
 
@@ -116,6 +120,7 @@ impl Cache {
             hash,
             capacity: AtomicI64::new(capacity),
             filled: AtomicI64::new(0),
+            live_filled: AtomicI64::new(initial_live_filled),
             piece_length,
             piece_count,
             total_length,
@@ -182,6 +187,10 @@ impl Cache {
         self.filled.load(Ordering::Acquire)
     }
 
+    pub fn live_filled(&self) -> i64 {
+        self.live_filled.load(Ordering::Acquire).max(0)
+    }
+
     pub fn piece_length(&self) -> u64 {
         self.piece_length
     }
@@ -243,12 +252,15 @@ impl Cache {
     /// Writes a downloaded block into `piece_id` at `offset`, triggering eviction if needed.
     pub fn write_block(self: &Arc<Self>, piece_id: usize, offset: usize, data: &[u8]) -> io::Result<usize> {
         if self.is_closed() {
-            return Ok(0);
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cache closed"));
         }
         let Some(piece) = self.get_piece(piece_id) else {
             return Ok(0);
         };
-        let (n, newly_allocated) = piece.write_at(data, offset)?;
+        let (n, newly_allocated, delta_size) = piece.write_at(data, offset)?;
+        if delta_size > 0 {
+            self.live_filled.fetch_add(delta_size, Ordering::AcqRel);
+        }
         if newly_allocated {
             self.trigger_clean_async();
         }
@@ -257,13 +269,29 @@ impl Cache {
 
     pub fn mark_piece_complete(&self, piece_id: usize) {
         if let Some(piece) = self.get_piece(piece_id) {
-            piece.mark_complete();
+            let delta = piece.mark_complete();
+            if delta > 0 {
+                self.live_filled.fetch_add(delta, Ordering::AcqRel);
+            }
         }
     }
 
     pub fn mark_piece_not_complete(&self, piece_id: usize) {
         if let Some(piece) = self.get_piece(piece_id) {
             piece.mark_not_complete();
+        }
+    }
+
+    pub fn release_piece(&self, piece_id: usize) {
+        if let Some(piece) = self.get_piece(piece_id) {
+            let released = piece.release();
+            if released > 0 {
+                let _ = self
+                    .live_filled
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some((cur - released).max(0))
+                    });
+            }
         }
     }
 
@@ -424,9 +452,16 @@ impl Cache {
 
     fn remove_piece(&self, piece: &Piece) {
         if !self.is_closed() {
-            piece.release();
+            let released = piece.release();
+            if released > 0 {
+                let _ = self
+                    .live_filled
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some((cur - released).max(0))
+                    });
+            }
             if let Some(cb) = self.priority_hook.read().as_ref() {
-                cb(piece.id, PiecePriority::None);
+                cb(piece.id, PiecePriority::None, 0);
             }
             if let Some(cb) = self.evict_hook.read().as_ref() {
                 cb(piece.id);
@@ -444,17 +479,20 @@ impl Cache {
 
         let mut candidates = Vec::new();
         let mut fill = 0i64;
+        let mut logical_fill = 0i64;
 
         for p in pieces.iter() {
-            if p.size() > 0 {
+            let sz = p.size();
+            if sz > 0 {
                 fill += p.mem_cost();
+                logical_fill += sz;
             }
             let protect = if !ranges.is_empty() {
                 in_ranges(&ranges, p.id) || is_id_in_file_be(&ranges, p.id, self.piece_length)
             } else {
                 is_id_in_file_be(&ranges, p.id, self.piece_length)
             };
-            if p.size() > 0 && !protect {
+            if sz > 0 && !protect {
                 candidates.push(Arc::clone(p));
             }
         }
@@ -474,6 +512,7 @@ impl Cache {
         });
 
         self.filled.store(fill, Ordering::Release);
+        self.live_filled.store(logical_fill, Ordering::Release);
         candidates
     }
 
@@ -494,7 +533,7 @@ impl Cache {
             if !keep && p.priority() != PiecePriority::None.as_i32() {
                 p.set_priority(PiecePriority::None);
                 if let Some(ref cb) = hook {
-                    cb(p.id, PiecePriority::None);
+                    cb(p.id, PiecePriority::None, 0);
                 }
             }
         }
@@ -543,10 +582,19 @@ impl Cache {
                     } else {
                         PiecePriority::Normal
                     };
-                    if pieces[i].priority() != prio.as_i32() {
+                    let start_block = if i == reader_pos && self.piece_length > 0 {
+                        let abs_off = r
+                            .offset
+                            .load(Ordering::Acquire)
+                            .saturating_add(r.file_offset);
+                        ((abs_off % self.piece_length) as usize) / BLOCK_SIZE
+                    } else {
+                        0
+                    };
+                    if i == reader_pos || pieces[i].priority() != prio.as_i32() {
                         pieces[i].set_priority(prio);
                         if let Some(ref cb) = hook {
-                            cb(i, prio);
+                            cb(i, prio, start_block);
                         }
                     }
                     limit += 1;
@@ -680,6 +728,20 @@ impl CacheStorage {
         if let Some(cache) = removed {
             cache.close();
         }
+    }
+
+    /// Removes `hash` only if it still points to `target`, then always closes `target`.
+    /// Prevents an expiring duplicate `Torrent` instance from closing a newer instance's cache.
+    pub fn close_if_same(&self, hash: InfoHash, target: &Arc<Cache>) {
+        {
+            let mut guard = self.caches.lock();
+            if let Some(existing) = guard.get(&hash)
+                && Arc::ptr_eq(existing, target)
+            {
+                guard.remove(&hash);
+            }
+        }
+        target.close();
     }
 
     pub fn close_all(&self) {

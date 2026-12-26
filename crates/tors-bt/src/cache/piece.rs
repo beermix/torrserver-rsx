@@ -278,27 +278,29 @@ impl Piece {
         self.notify.notify_waiters();
     }
 
-    /// Writes `data` at `off`, returning `(bytes_written, newly_allocated)`.
-    pub fn write_at(&self, data: &[u8], off: usize) -> io::Result<(usize, bool)> {
+    /// Writes `data` at `off`, returning `(bytes_written, newly_allocated, delta_size)`.
+    pub fn write_at(&self, data: &[u8], off: usize) -> io::Result<(usize, bool, i64)> {
         let (n, newly_allocated) = match &self.backend {
             PieceBackend::Mem(m) => m.write_at(data, off)?,
             PieceBackend::Disk(d) => (d.write_at(data, off)?, false),
         };
+        let mut delta_size = 0i64;
         if n > 0 {
-            let new_size = (self.size.load(Ordering::Relaxed) + n as i64).min(self.piece_len as i64);
-            self.size.store(new_size, Ordering::Release);
+            let old_size = self.size.load(Ordering::Acquire);
             self.accessed.store(now_unix(), Ordering::Release);
 
-            // Mark fully covered 16 KiB blocks as received.
+            // Mark fully covered 16 KiB blocks as received and track exact new bytes.
             let mut blocks = self.blocks_received.write();
             let start_block = off / BLOCK_SIZE;
             let end_byte = (off + n).min(self.piece_len);
+            let mut added_block_bytes = 0i64;
             let mut blk = start_block;
             while blk < blocks.len() {
                 let blk_start = blk * BLOCK_SIZE;
                 let blk_end = ((blk + 1) * BLOCK_SIZE).min(self.piece_len);
-                if blk_start >= off && blk_end <= end_byte {
+                if blk_start >= off && blk_end <= end_byte && !blocks[blk] {
                     blocks[blk] = true;
+                    added_block_bytes += (blk_end - blk_start) as i64;
                 }
                 if blk_end >= end_byte {
                     break;
@@ -306,9 +308,25 @@ impl Piece {
                 blk += 1;
             }
             drop(blocks);
+
+            let new_size = if added_block_bytes > 0 {
+                (old_size + added_block_bytes).min(self.piece_len as i64)
+            } else {
+                // Keep sub-block writes visible while avoiding double-counting duplicate blocks.
+                let partial_len = if n < BLOCK_SIZE {
+                    (end_byte as i64).min(self.piece_len as i64)
+                } else {
+                    old_size
+                };
+                old_size.max(partial_len)
+            };
+            if new_size > old_size {
+                self.size.store(new_size, Ordering::Release);
+                delta_size = new_size - old_size;
+            }
             self.notify.notify_waiters();
         }
-        Ok((n, newly_allocated))
+        Ok((n, newly_allocated, delta_size))
     }
 
     /// Reads bytes from this piece without checking completion (caller checks availability).
@@ -361,32 +379,34 @@ impl Piece {
         self.blocks_received.read().iter().all(|&b| b)
     }
 
-    pub fn mark_complete(&self) {
-        self.size.store(self.piece_len as i64, Ordering::Release);
+    pub fn mark_complete(&self) -> i64 {
+        let old_size = self.size.swap(self.piece_len as i64, Ordering::AcqRel);
         self.complete.store(true, Ordering::Release);
         for b in self.blocks_received.write().iter_mut() {
             *b = true;
         }
         self.accessed.store(now_unix(), Ordering::Release);
         self.notify.notify_waiters();
+        (self.piece_len as i64 - old_size).max(0)
     }
 
     pub fn mark_not_complete(&self) {
         self.complete.store(false, Ordering::Release);
     }
 
-    pub fn release(&self) {
+    pub fn release(&self) -> i64 {
         match &self.backend {
             PieceBackend::Mem(m) => m.release(),
             PieceBackend::Disk(d) => d.release(),
         }
-        self.size.store(0, Ordering::Release);
+        let old_size = self.size.swap(0, Ordering::AcqRel);
         self.complete.store(false, Ordering::Release);
         self.priority
             .store(PiecePriority::None.as_i32(), Ordering::Release);
         for b in self.blocks_received.write().iter_mut() {
             *b = false;
         }
+        old_size
     }
 
     #[cfg(test)]

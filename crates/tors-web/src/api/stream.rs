@@ -174,6 +174,12 @@ pub async fn stream(
         let _ = state.backend.preload(&tor.hash, index).await;
     }
 
+    let tor = if preload {
+        state.backend.get_torrent(&tor.hash).unwrap_or(tor)
+    } else {
+        tor
+    };
+
     if stat && !not_auth {
         return (StatusCode::OK, Json(tor)).into_response();
     }

@@ -264,6 +264,10 @@ impl TorrReader {
             ));
         }
         let new_off = target as u64;
+        if new_off == cur && self.pending_wait.is_none() && !self.in_flight_poll {
+            self.shared.last_access.store(now_unix(), Ordering::Release);
+            return Ok(new_off);
+        }
         self.pending_wait = None;
         if self.in_flight_poll {
             self.shared.end_io();

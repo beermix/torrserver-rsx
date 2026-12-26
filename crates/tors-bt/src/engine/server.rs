@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -212,10 +213,12 @@ impl BtServer {
         };
 
         let torrents_ref = Arc::clone(&self.torrents);
-        let on_remove = Arc::new(move |hash: InfoHash| {
-            torrents_ref.remove(&hash);
+        let on_remove = Arc::new(move |hash: InfoHash, inst_id: u64| {
+            torrents_ref.remove_if(&hash, |_, v| v.instance_id() == inst_id);
         });
 
+        let responsive_mode = cfg.responsive_mode;
+        let disconnect_timeout_secs = cfg.torrent_disconnect_timeout;
         let shared = Arc::new(EngineShared {
             config: cfg,
             peer_id,
@@ -230,6 +233,8 @@ impl BtServer {
             utp: utp.clone(),
             lpd,
             disc_resolver: self.disc_resolver.read().clone(),
+            responsive_mode: AtomicBool::new(responsive_mode),
+            disconnect_timeout_secs: AtomicI32::new(disconnect_timeout_secs),
             on_remove,
         });
 
@@ -316,6 +321,22 @@ impl BtServer {
         }
     }
 
+    /// Updates hot config fields synchronously without reconnecting the BitTorrent client.
+    pub fn set_hot_config(&self, mut new_config: BtConfig) {
+        new_config.clamp();
+        let responsive = new_config.responsive_mode;
+        let timeout = new_config.torrent_disconnect_timeout;
+        *self.config.write() = new_config;
+        if let Some(rt) = self.runtime.read().as_ref() {
+            rt.shared
+                .responsive_mode
+                .store(responsive, Ordering::Relaxed);
+            rt.shared
+                .disconnect_timeout_secs
+                .store(timeout, Ordering::Relaxed);
+        }
+    }
+
     /// Reconfigures settings, drops all active torrents, and reconnects cleanly.
     pub async fn update_config(self: &Arc<Self>, mut new_config: BtConfig) -> Result<()> {
         new_config.clamp();
@@ -331,6 +352,52 @@ impl BtServer {
             .reconfigure(custom_url, def_trackers, proxy_for_list);
         self.disconnect();
         self.connect().await
+    }
+
+    /// Atomically returns the existing live `Torrent` for `hash` or starts and inserts a single
+    /// new instance under the `DashMap` shard lock.
+    fn get_or_insert_active(
+        &self,
+        spec: TorrentSpec,
+        shared: Arc<EngineShared>,
+        db_meta: Option<&TorrentDbRecord>,
+    ) -> Result<(Arc<Torrent>, bool)> {
+        let hash = spec.info_hash;
+        match self.torrents.entry(hash) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                if !occ.get().is_closed() {
+                    return Ok((Arc::clone(occ.get()), false));
+                }
+                let t = Torrent::start(spec, shared)?;
+                if let Some(db) = db_meta {
+                    t.set_metadata_fields(
+                        Some(db.title.clone()),
+                        Some(db.poster.clone()),
+                        Some(db.category.clone()),
+                        Some(db.data.clone()),
+                    );
+                    t.set_timestamp(db.timestamp);
+                    t.set_size(db.size);
+                }
+                occ.insert(Arc::clone(&t));
+                Ok((t, true))
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                let t = Torrent::start(spec, shared)?;
+                if let Some(db) = db_meta {
+                    t.set_metadata_fields(
+                        Some(db.title.clone()),
+                        Some(db.poster.clone()),
+                        Some(db.category.clone()),
+                        Some(db.data.clone()),
+                    );
+                    t.set_timestamp(db.timestamp);
+                    t.set_size(db.size);
+                }
+                vac.insert(Arc::clone(&t));
+                Ok((t, true))
+            }
+        }
     }
 
     /// Adds or retrieves an active torrent (matching Go `apihelper.go::AddTorrent`).
@@ -383,13 +450,7 @@ impl BtServer {
             spec.info_bytes = db.info_bytes.clone();
         }
 
-        let torr = if let Some(existing) = self.torrents.get(&spec.info_hash) {
-            Arc::clone(existing.value())
-        } else {
-            let t = Torrent::start(spec.clone(), shared)?;
-            self.torrents.insert(spec.info_hash, Arc::clone(&t));
-            t
-        };
+        let (torr, _) = self.get_or_insert_active(spec.clone(), shared, None)?;
 
         // Populate metadata fields: explicit non-empty request fields take precedence over
         // auto-populated torrent info name (matching Go `apihelper.go`).
@@ -430,58 +491,59 @@ impl BtServer {
         Ok(torr)
     }
 
-    /// Gets a torrent by 40-hex or 32-base32 hash. If only in DB, returns the DB snapshot
-    /// and starts activating it in the background (matching Go `apihelper.go::GetTorrent`).
+    /// Gets a torrent by 40-hex or 32-base32 hash. If only in DB, atomically activates a single
+    /// instance and starts `got_info()` in the background.
     pub fn get_torrent(&self, hash_str: &str) -> Option<Arc<Torrent>> {
         let hash = InfoHash::from_hex_or_base32(hash_str)?;
         let timeout_secs = self.config.read().torrent_disconnect_timeout.clamp(1, 60) as u64;
-        if let Some(active) = self.torrents.get(&hash) {
+        if let Some(active) = self.torrents.get(&hash)
+            && !active.is_closed()
+        {
             active.add_expired_time(Duration::from_secs(timeout_secs));
             return Some(Arc::clone(active.value()));
         }
 
         let db_rec = self.store.get_torrent(hash)?;
-        let snapshot = Torrent::from_db_record(&db_rec);
-
-        if let Some(shared) = self.runtime.read().as_ref().map(|r| Arc::clone(&r.shared)) {
-            let torrents = Arc::clone(&self.torrents);
-            tokio::spawn(async move {
-                if let Ok(active) = Torrent::start(db_rec.to_spec(), shared) {
-                    active.set_metadata_fields(
-                        Some(db_rec.title),
-                        Some(db_rec.poster),
-                        Some(db_rec.category),
-                        Some(db_rec.data),
-                    );
-                    active.set_timestamp(db_rec.timestamp);
-                    active.set_size(db_rec.size);
-                    torrents.insert(hash, Arc::clone(&active));
-                    let _ = active.got_info().await;
-                }
-            });
+        if let Some(shared) = self.runtime.read().as_ref().map(|r| Arc::clone(&r.shared))
+            && let Ok((active, created)) =
+                self.get_or_insert_active(db_rec.to_spec(), shared, Some(&db_rec))
+        {
+            active.add_expired_time(Duration::from_secs(timeout_secs));
+            if created {
+                let bg = Arc::clone(&active);
+                tokio::spawn(async move {
+                    let _ = bg.got_info().await;
+                });
+            }
+            return Some(active);
         }
 
-        Some(snapshot)
+        Some(Torrent::from_db_record(&db_rec))
     }
 
-    /// Returns an active torrent (activating from DB if necessary) and awaits metadata.
+    /// Returns an active torrent (atomically activating from DB if necessary).
     pub async fn get_or_activate_torrent(&self, hash_str: &str) -> Option<Arc<Torrent>> {
         let hash = InfoHash::from_hex_or_base32(hash_str)?;
-        if let Some(active) = self.torrents.get(&hash) {
+        if let Some(active) = self.torrents.get(&hash)
+            && !active.is_closed()
+        {
             return Some(Arc::clone(active.value()));
         }
         let db_rec = self.store.get_torrent(hash)?;
         let shared = self.runtime.read().as_ref().map(|r| Arc::clone(&r.shared))?;
-        let active = Torrent::start(db_rec.to_spec(), shared).ok()?;
-        active.set_metadata_fields(
-            Some(db_rec.title),
-            Some(db_rec.poster),
-            Some(db_rec.category),
-            Some(db_rec.data),
-        );
-        active.set_timestamp(db_rec.timestamp);
-        active.set_size(db_rec.size);
-        self.torrents.insert(hash, Arc::clone(&active));
+        let (active, created) = self
+            .get_or_insert_active(db_rec.to_spec(), shared, Some(&db_rec))
+            .ok()?;
+        if created {
+            if active.meta().is_some() {
+                let _ = active.got_info().await;
+            } else {
+                let bg = Arc::clone(&active);
+                tokio::spawn(async move {
+                    let _ = bg.got_info().await;
+                });
+            }
+        }
         Some(active)
     }
 

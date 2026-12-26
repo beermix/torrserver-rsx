@@ -1,9 +1,9 @@
 //! Piece scheduler (streaming priority + pipelining + endgame + SHA-1 verification),
 //! BEP 9 `ut_metadata` assembler, and atomic `TorrentStats`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -53,6 +53,7 @@ enum BlockState {
 struct PieceDownloadState {
     priority: PiecePriority,
     complete: bool,
+    first_block: usize,
     blocks: Vec<BlockState>,
 }
 
@@ -63,7 +64,12 @@ pub struct PieceScheduler {
     stats: Arc<TorrentStats>,
     state: Mutex<Vec<PieceDownloadState>>,
     work_notify: Arc<Notify>,
+    work_version: AtomicU64,
+    peer_speeds: Mutex<HashMap<u64, f64>>,
     request_timeout: Duration,
+    now_request_timeout: Duration,
+    now_hedge_after: Duration,
+    fast_hedge_after: Duration,
 }
 
 impl PieceScheduler {
@@ -86,6 +92,7 @@ impl PieceScheduler {
             pieces.push(PieceDownloadState {
                 priority: PiecePriority::None,
                 complete,
+                first_block: 0,
                 blocks: vec![initial_block; num_blocks],
             });
         }
@@ -96,16 +103,23 @@ impl PieceScheduler {
             stats,
             state: Mutex::new(pieces),
             work_notify: Arc::new(Notify::new()),
-            request_timeout: Duration::from_secs(8),
+            work_version: AtomicU64::new(0),
+            peer_speeds: Mutex::new(HashMap::new()),
+            request_timeout: Duration::from_secs(6),
+            now_request_timeout: Duration::from_millis(1500),
+            now_hedge_after: Duration::from_millis(400),
+            fast_hedge_after: Duration::from_millis(200),
         });
 
         // Hook cache priority & eviction callbacks directly into scheduler.
         let s_prio = Arc::downgrade(&sched);
-        sched.cache.set_priority_hook(Arc::new(move |piece_id, prio| {
-            if let Some(s) = s_prio.upgrade() {
-                s.set_piece_priority(piece_id, prio);
-            }
-        }));
+        sched
+            .cache
+            .set_priority_hook(Arc::new(move |piece_id, prio, start_block| {
+                if let Some(s) = s_prio.upgrade() {
+                    s.set_piece_priority_with_start(piece_id, prio, start_block);
+                }
+            }));
         let s_evict = Arc::downgrade(&sched);
         sched.cache.set_evict_hook(Arc::new(move |piece_id| {
             if let Some(s) = s_evict.upgrade() {
@@ -132,15 +146,70 @@ impl PieceScheduler {
         Arc::clone(&self.work_notify)
     }
 
+    pub fn work_version(&self) -> u64 {
+        self.work_version.load(Ordering::Acquire)
+    }
+
+    pub fn report_peer_speed(&self, peer_id: u64, ewma_bps: f64) {
+        self.peer_speeds.lock().insert(peer_id, ewma_bps);
+    }
+
+    pub fn remove_peer_speed(&self, peer_id: u64) {
+        self.peer_speeds.lock().remove(&peer_id);
+    }
+
+    fn bump_work(&self) {
+        self.work_version.fetch_add(1, Ordering::Release);
+        self.work_notify.notify_waiters();
+    }
+
     pub fn set_piece_priority(&self, piece_id: usize, prio: PiecePriority) {
-        let mut guard = self.state.lock();
-        if let Some(p) = guard.get_mut(piece_id) {
-            let wake = prio > p.priority && !p.complete;
-            p.priority = prio;
-            drop(guard);
-            if wake {
-                self.work_notify.notify_waiters();
+        self.set_piece_priority_with_start(piece_id, prio, 0);
+    }
+
+    pub fn set_piece_priority_with_start(
+        &self,
+        piece_id: usize,
+        prio: PiecePriority,
+        start_block: usize,
+    ) {
+        let mut wake = false;
+        {
+            let mut guard = self.state.lock();
+            if let Some(p) = guard.get_mut(piece_id) {
+                let old_prio = p.priority;
+                let old_first = p.first_block;
+                p.priority = prio;
+
+                if prio == PiecePriority::Now {
+                    let max_blk = p.blocks.len().saturating_sub(1);
+                    p.first_block = start_block.min(max_blk);
+                    if !p.complete && (prio > old_prio || p.first_block != old_first) {
+                        wake = true;
+                    }
+                } else if prio == PiecePriority::None {
+                    p.first_block = 0;
+                    if !p.complete {
+                        for b in &mut p.blocks {
+                            if matches!(*b, BlockState::InFlight { .. }) {
+                                *b = BlockState::Missing;
+                                wake = true;
+                            }
+                        }
+                    }
+                    if old_prio != PiecePriority::None {
+                        wake = true;
+                    }
+                } else {
+                    p.first_block = 0;
+                    if !p.complete && prio > old_prio {
+                        wake = true;
+                    }
+                }
             }
+        }
+        if wake {
+            self.bump_work();
         }
     }
 
@@ -148,9 +217,50 @@ impl PieceScheduler {
         let mut guard = self.state.lock();
         if let Some(p) = guard.get_mut(piece_id) {
             p.complete = false;
+            p.first_block = 0;
             for b in &mut p.blocks {
                 *b = BlockState::Missing;
             }
+            drop(guard);
+            self.bump_work();
+        }
+    }
+
+    /// Returns true if an in-flight block should be cancelled (piece completed, deprioritized,
+    /// or block already received from another peer).
+    pub fn should_cancel_block(&self, req: &BlockRequest) -> bool {
+        let guard = self.state.lock();
+        let Some(p) = guard.get(req.piece as usize) else {
+            return true;
+        };
+        if p.complete || p.priority == PiecePriority::None {
+            return true;
+        }
+        let blk_idx = (req.begin as usize) / BLOCK_SIZE;
+        p.blocks
+            .get(blk_idx)
+            .is_some_and(|b| *b == BlockState::Received)
+    }
+
+    /// Releases a single block assigned to `peer_id` without disturbing other peers or received data.
+    pub fn release_single_block(&self, peer_id: u64, req: &BlockRequest) {
+        let mut released = false;
+        {
+            let mut guard = self.state.lock();
+            if let Some(p) = guard.get_mut(req.piece as usize)
+                && !p.complete
+            {
+                let blk_idx = (req.begin as usize) / BLOCK_SIZE;
+                if let Some(b) = p.blocks.get_mut(blk_idx)
+                    && matches!(*b, BlockState::InFlight { peer_id: holder, .. } if holder == peer_id)
+                {
+                    *b = BlockState::Missing;
+                    released = true;
+                }
+            }
+        }
+        if released {
+            self.bump_work();
         }
     }
 
@@ -183,7 +293,7 @@ impl PieceScheduler {
         &self,
         peer_id: u64,
         peer_has: &[bool],
-        peer_inflight: &HashSet<BlockRequest>,
+        peer_inflight: &HashMap<BlockRequest, Instant>,
         max_requests: usize,
     ) -> Vec<BlockRequest> {
         if max_requests == 0 {
@@ -209,23 +319,32 @@ impl PieceScheduler {
 
         let mut picked = Vec::with_capacity(max_requests);
 
-        // Pass 1: pick Missing or timed-out InFlight blocks.
-        for &(_, piece_idx) in &candidates {
+        // Pass 1: pick Missing or timed-out InFlight blocks (cycling from `first_block`).
+        for &(prio, piece_idx) in &candidates {
             if picked.len() >= max_requests {
                 break;
             }
+            let timeout = if prio == PiecePriority::Now {
+                self.now_request_timeout
+            } else {
+                self.request_timeout
+            };
             let p_len = self.meta.piece_len(piece_idx);
             let p_state = &mut guard[piece_idx];
-            for (blk_idx, bstate) in p_state.blocks.iter_mut().enumerate() {
+            let num_blocks = p_state.blocks.len();
+            let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
+            for step in 0..num_blocks {
                 if picked.len() >= max_requests {
                     break;
                 }
+                let blk_idx = (start_blk + step) % num_blocks;
+                let bstate = &mut p_state.blocks[blk_idx];
                 let can_assign = match *bstate {
                     BlockState::Missing => true,
                     BlockState::InFlight {
                         peer_id: holder,
                         since,
-                    } => holder != peer_id && now.duration_since(since) >= self.request_timeout,
+                    } => holder != peer_id && now.duration_since(since) >= timeout,
                     BlockState::Received => false,
                 };
                 if can_assign {
@@ -236,7 +355,7 @@ impl PieceScheduler {
                         begin,
                         length,
                     };
-                    if !peer_inflight.contains(&req) {
+                    if !peer_inflight.contains_key(&req) {
                         *bstate = BlockState::InFlight {
                             peer_id,
                             since: now,
@@ -247,31 +366,70 @@ impl PieceScheduler {
             }
         }
 
-        // Pass 2 (Endgame mode): if we still have capacity and there are in-flight blocks
-        // on highest-priority pieces owned by other peers, duplicate-request them.
+        // Pass 2 (Endgame / hedging): duplicate-request in-flight blocks on top-priority pieces
+        // owned by other peers (for `Now`, fast peers hedge slower holders after 200ms).
         if picked.len() < max_requests {
-            for &(_, piece_idx) in candidates.iter().take(2) {
+            let peer_bps = self
+                .peer_speeds
+                .lock()
+                .get(&peer_id)
+                .copied()
+                .unwrap_or(0.0);
+            for &(prio, piece_idx) in candidates.iter().take(2) {
                 if picked.len() >= max_requests {
                     break;
                 }
                 let p_len = self.meta.piece_len(piece_idx);
                 let p_state = &guard[piece_idx];
-                for (blk_idx, bstate) in p_state.blocks.iter().enumerate() {
-                    if picked.len() >= max_requests {
-                        break;
-                    }
-                    if let BlockState::InFlight { peer_id: holder, .. } = *bstate
-                        && holder != peer_id
-                    {
-                        let begin = (blk_idx * BLOCK_SIZE) as u32;
-                        let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
-                        let req = BlockRequest {
-                            piece: piece_idx as u32,
-                            begin,
-                            length,
-                        };
-                        if !peer_inflight.contains(&req) {
-                            picked.push(req);
+                let num_blocks = p_state.blocks.len();
+                let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
+                let hedge_pass = if prio == PiecePriority::Now { 2 } else { 1 };
+                for pass in 0..hedge_pass {
+                    for step in 0..num_blocks {
+                        if picked.len() >= max_requests {
+                            break;
+                        }
+                        let blk_idx = (start_blk + step) % num_blocks;
+                        if let BlockState::InFlight {
+                            peer_id: holder,
+                            since,
+                        } = p_state.blocks[blk_idx]
+                            && holder != peer_id
+                        {
+                            let holder_bps = if prio == PiecePriority::Now && peer_bps > 256_000.0 {
+                                self.peer_speeds
+                                    .lock()
+                                    .get(&holder)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                            } else {
+                                f64::MAX
+                            };
+                            let threshold = if prio == PiecePriority::Now
+                                && peer_bps > 256_000.0
+                                && holder_bps < peer_bps * 0.35
+                            {
+                                self.fast_hedge_after
+                            } else {
+                                self.now_hedge_after
+                            };
+                            let old_enough = now.duration_since(since) >= threshold;
+                            if prio == PiecePriority::Now && pass == 0 && !old_enough {
+                                continue;
+                            }
+                            if prio == PiecePriority::Now && pass == 1 && old_enough {
+                                continue;
+                            }
+                            let begin = (blk_idx * BLOCK_SIZE) as u32;
+                            let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
+                            let req = BlockRequest {
+                                piece: piece_idx as u32,
+                                begin,
+                                length,
+                            };
+                            if !peer_inflight.contains_key(&req) && !picked.contains(&req) {
+                                picked.push(req);
+                            }
                         }
                     }
                 }
@@ -283,6 +441,7 @@ impl PieceScheduler {
 
     /// Releases any blocks currently assigned to a disconnected or choked peer.
     pub fn release_peer_inflight(&self, peer_id: u64) {
+        self.remove_peer_speed(peer_id);
         let mut guard = self.state.lock();
         let mut released = false;
         for p in guard.iter_mut() {
@@ -302,7 +461,7 @@ impl PieceScheduler {
         }
         drop(guard);
         if released {
-            self.work_notify.notify_waiters();
+            self.bump_work();
         }
     }
 
@@ -311,6 +470,9 @@ impl PieceScheduler {
     ///
     /// Returns `Some(piece_idx)` if the piece just completed and passed SHA-1 verification.
     pub fn on_block_received(&self, piece_idx: u32, begin: u32, data: &[u8]) -> Option<u32> {
+        if self.cache.is_closed() {
+            return None;
+        }
         let idx = piece_idx as usize;
         let off = begin as usize;
         let p_len = self.meta.piece_len(idx);
@@ -381,7 +543,7 @@ impl PieceScheduler {
                 }
             }
             self.cache.mark_piece_complete(idx);
-            self.work_notify.notify_waiters();
+            self.bump_work();
             Some(piece_idx)
         } else {
             tracing::warn!(
@@ -389,10 +551,7 @@ impl PieceScheduler {
                 self.meta.info_hash
             );
             self.stats.pieces_dirtied_bad.fetch_add(1, Ordering::Relaxed);
-            self.cache.mark_piece_not_complete(idx);
-            if let Some(p) = self.cache.get_piece(idx) {
-                p.release();
-            }
+            self.cache.release_piece(idx);
             {
                 let mut guard = self.state.lock();
                 if let Some(p) = guard.get_mut(idx) {
@@ -402,7 +561,7 @@ impl PieceScheduler {
                     }
                 }
             }
-            self.work_notify.notify_waiters();
+            self.bump_work();
             None
         }
     }

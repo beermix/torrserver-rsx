@@ -2,11 +2,11 @@
 //! tracker/DHT/PEX/LPD peer management, streaming readers, preload, read_file,
 //! status (`status()` 0ms and `status_wait(timeout)`), and expiration watchdog.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -31,6 +31,9 @@ use crate::state::{CacheState, TorrentFileStat, TorrentStat, TorrentStatus};
 use crate::torrshash::{self, Tag, TorrsHash};
 use crate::utils::{IpBlocklist, TokenBucket};
 
+/// Global monotonic counter distinguishing active `Torrent` instances for safe `DashMap` removal.
+static NEXT_TORRENT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -53,7 +56,9 @@ pub(crate) struct EngineShared {
     pub utp: Option<Arc<UtpSocketUdp>>,
     pub lpd: Option<Arc<LpdService>>,
     pub disc_resolver: Option<Arc<dyn DiscResolver>>,
-    pub on_remove: Arc<dyn Fn(InfoHash) + Send + Sync>,
+    pub responsive_mode: AtomicBool,
+    pub disconnect_timeout_secs: AtomicI32,
+    pub on_remove: Arc<dyn Fn(InfoHash, u64) + Send + Sync>,
 }
 
 struct MutableMeta {
@@ -78,6 +83,7 @@ struct MutableMeta {
 
 /// An active or DB-backed torrent managed by `BtServer`.
 pub struct Torrent {
+    instance_id: u64,
     info_hash: InfoHash,
     spec: RwLock<TorrentSpec>,
     fields: Mutex<MutableMeta>,
@@ -102,6 +108,7 @@ impl Torrent {
         let (peer_tx, _rx) = mpsc::unbounded_channel();
         let (have_tx, _) = broadcast::channel(64);
         Arc::new(Self {
+            instance_id: NEXT_TORRENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             info_hash: record.info_hash,
             spec: RwLock::new(record.to_spec()),
             fields: Mutex::new(MutableMeta {
@@ -151,6 +158,7 @@ impl Torrent {
         let display_name = spec.display_name.clone();
 
         let torr = Arc::new(Self {
+            instance_id: NEXT_TORRENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             info_hash,
             spec: RwLock::new(spec),
             fields: Mutex::new(MutableMeta {
@@ -206,6 +214,10 @@ impl Torrent {
         }
 
         Ok(torr)
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     pub fn hash(&self) -> InfoHash {
@@ -387,7 +399,7 @@ impl Torrent {
             let extra = self
                 .shared
                 .as_ref()
-                .map(|s| s.config.torrent_disconnect_timeout.max(0) as u64)
+                .map(|s| s.disconnect_timeout_secs.load(Ordering::Relaxed).max(0) as u64)
                 .unwrap_or(30);
             Duration::from_secs(60 + extra)
         });
@@ -408,10 +420,15 @@ impl Torrent {
 
     /// Mirrors Go `Torrent.GotInfo()`: transitions through `TorrentGettingInfo` -> `TorrentWorking`.
     pub async fn got_info(self: &Arc<Self>) -> bool {
+        self.got_info_timeout(None).await
+    }
+
+    /// Transitions through `TorrentGettingInfo` -> `TorrentWorking` with an optional custom timeout.
+    pub async fn got_info_timeout(self: &Arc<Self>, timeout: Option<Duration>) -> bool {
         let disconnect_secs = self
             .shared
             .as_ref()
-            .map(|s| s.config.torrent_disconnect_timeout.max(1) as u64)
+            .map(|s| s.disconnect_timeout_secs.load(Ordering::Relaxed).max(1) as u64)
             .unwrap_or(30);
 
         {
@@ -430,7 +447,7 @@ impl Torrent {
             }
         }
 
-        if self.wait_info(None).await {
+        if self.wait_info(timeout).await {
             let is_closed = {
                 let mut f = self.fields.lock();
                 if f.stat == TorrentStat::TorrentGettingInfo {
@@ -444,7 +461,14 @@ impl Torrent {
             self.add_expired_time(Duration::from_secs(disconnect_secs));
             true
         } else {
-            self.close();
+            if timeout.is_none() {
+                self.close();
+            } else {
+                let mut f = self.fields.lock();
+                if f.stat == TorrentStat::TorrentGettingInfo {
+                    f.stat = TorrentStat::TorrentAdded;
+                }
+            }
             false
         }
     }
@@ -455,7 +479,11 @@ impl Torrent {
     }
 
     /// Returns `TorrentStatus`, waiting up to `timeout` for virtual-disc resolution if enabled.
+    /// During `TorrentPreload`, returns immediately so Lampa polling is never blocked.
     pub async fn status_wait(&self, timeout: Duration) -> TorrentStatus {
+        if self.stat() == TorrentStat::TorrentPreload {
+            return self.build_status(None);
+        }
         let lookup = self.shared.as_ref().and_then(|shared| {
             if !shared.config.enable_virtual_discs {
                 return None;
@@ -527,6 +555,7 @@ impl Torrent {
 
         if let Some(ref c) = cache {
             st.loaded_size = c.bytes_completed();
+            st.preloaded_bytes = c.live_filled();
         }
 
         if let Some(ref m) = meta {
@@ -640,12 +669,12 @@ impl Torrent {
         let responsive = self
             .shared
             .as_ref()
-            .map(|s| s.config.responsive_mode)
+            .map(|s| s.responsive_mode.load(Ordering::Relaxed))
             .unwrap_or(true);
         let timeout_secs = self
             .shared
             .as_ref()
-            .map(|s| s.config.torrent_disconnect_timeout.max(1) as u64)
+            .map(|s| s.disconnect_timeout_secs.load(Ordering::Relaxed).max(1) as u64)
             .unwrap_or(30);
         let weak = Arc::downgrade(self);
         let on_close = Arc::new(move || {
@@ -702,40 +731,80 @@ impl Torrent {
         Ok(buf)
     }
 
+    /// Enters `TorrentPreload` state for the lifetime of the returned guard.
+    /// Keeps `expired_at` fresh every second and cancels readers / restores `TorrentWorking` on drop.
+    pub fn begin_preload(self: &Arc<Self>, size: i64) -> Option<PreloadGuard> {
+        if size <= 0 {
+            return None;
+        }
+        let disconnect_secs = self
+            .shared
+            .as_ref()
+            .map(|s| s.disconnect_timeout_secs.load(Ordering::Relaxed).clamp(1, 60) as u64)
+            .unwrap_or(30);
+        {
+            let mut f = self.fields.lock();
+            let has_meta = self.meta.read().is_some();
+            if f.stat == TorrentStat::TorrentAdded && has_meta {
+                f.stat = TorrentStat::TorrentWorking;
+            }
+            if f.stat != TorrentStat::TorrentWorking || !has_meta {
+                return None;
+            }
+            f.preload_size = size;
+            f.stat = TorrentStat::TorrentPreload;
+        }
+
+        let cancel = self.closed.child_token();
+        let hb_cancel = cancel.clone();
+        let hb_torr = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    _ = hb_cancel.cancelled() => return,
+                    _ = tick.tick() => {
+                        if hb_torr.stat() != TorrentStat::TorrentPreload {
+                            return;
+                        }
+                        let st = hb_torr.status();
+                        tracing::debug!(
+                            "Preload: {} {} / {} Speed: {} B/s Peers: {}/{} [Seeds: {}]",
+                            st.hash,
+                            st.preloaded_bytes,
+                            st.preload_size,
+                            st.download_speed as i64,
+                            st.active_peers,
+                            st.total_peers,
+                            st.connected_seeders,
+                        );
+                        hb_torr.add_expired_time(Duration::from_secs(disconnect_secs));
+                    }
+                }
+            }
+        });
+
+        Some(PreloadGuard {
+            torr: Arc::clone(self),
+            cancel,
+            disconnect_secs,
+        })
+    }
+
     /// Preloads the head and tail (8/16 MiB) of `file_id` (port of Go `server/torr/preload.go`).
     pub async fn preload(self: &Arc<Self>, file_id: i32, mut size: i64) {
         if size <= 0 {
             return;
         }
-        self.fields.lock().preload_size = size;
 
-        if self.stat() == TorrentStat::TorrentGettingInfo {
-            if !self.wait_info(None).await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
+        if matches!(
+            self.stat(),
+            TorrentStat::TorrentAdded | TorrentStat::TorrentGettingInfo
+        ) && !self.got_info().await
         {
-            let mut f = self.fields.lock();
-            if f.stat != TorrentStat::TorrentWorking || self.meta.read().is_none() {
-                return;
-            }
-            f.stat = TorrentStat::TorrentPreload;
+            return;
         }
-
-        struct RestoreStat(Arc<Torrent>);
-        impl Drop for RestoreStat {
-            fn drop(&mut self) {
-                let mut f = self.0.fields.lock();
-                if f.stat == TorrentStat::TorrentPreload {
-                    f.stat = TorrentStat::TorrentWorking;
-                }
-                f.bit_rate.clear();
-                f.duration_seconds = 0.0;
-            }
-        }
-        let _restore = RestoreStat(Arc::clone(self));
 
         let Some(meta) = self.meta.read().clone() else {
             return;
@@ -751,6 +820,11 @@ impl Torrent {
             size = file.length as i64;
         }
 
+        let Some(guard) = self.begin_preload(size) else {
+            return;
+        };
+        let cancel = guard.cancel_token();
+
         let start_end = meta.piece_length.max(8 << 20);
         let reader_start_end = if (size as u64) > start_end {
             (size as u64) - start_end
@@ -764,8 +838,9 @@ impl Torrent {
         let tail_handle = if reader_end_start > reader_start_end {
             let this = Arc::clone(self);
             let f_clone = file.clone();
+            let c_tail = cancel.clone();
             Some(tokio::spawn(async move {
-                if this.stat() != TorrentStat::TorrentPreload {
+                if c_tail.is_cancelled() || this.stat() != TorrentStat::TorrentPreload {
                     return;
                 }
                 let Ok(mut r_end) = this.new_reader_for_file(&f_clone) else {
@@ -773,12 +848,16 @@ impl Torrent {
                 };
                 r_end.set_responsive(true);
                 r_end.set_readahead(0);
+                r_end.set_cancellation(c_tail.clone());
                 if r_end.seek(SeekFrom::Start(reader_end_start)).await.is_err() {
                     return;
                 }
                 let mut off = reader_end_start;
                 let mut tmp = vec![0u8; 32_768];
-                while off < reader_end_end && this.stat() == TorrentStat::TorrentPreload {
+                while off < reader_end_end
+                    && !c_tail.is_cancelled()
+                    && this.stat() == TorrentStat::TorrentPreload
+                {
                     match r_end.read(&mut tmp).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => off += n as u64,
@@ -791,6 +870,7 @@ impl Torrent {
 
         if let Ok(mut r_start) = self.new_reader_for_file(&file) {
             r_start.set_responsive(true);
+            r_start.set_cancellation(cancel.clone());
             let mut readahead = (meta.piece_length * 4) as i64;
             if reader_start_end < (readahead as u64) {
                 readahead = 0;
@@ -799,7 +879,10 @@ impl Torrent {
 
             let mut off = 0u64;
             let mut tmp = vec![0u8; 32_768];
-            while off < reader_start_end && self.stat() == TorrentStat::TorrentPreload {
+            while off < reader_start_end
+                && !cancel.is_cancelled()
+                && self.stat() == TorrentStat::TorrentPreload
+            {
                 match r_start.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -841,8 +924,10 @@ impl Torrent {
         self.got_info_notify.notify_waiters();
 
         if let Some(ref shared) = self.shared {
-            (shared.on_remove)(self.info_hash);
-            shared.storage.close_hash(self.info_hash);
+            (shared.on_remove)(self.info_hash, self.instance_id);
+            if let Some(cache) = self.cache.write().take() {
+                shared.storage.close_if_same(self.info_hash, &cache);
+            }
         } else if let Some(cache) = self.cache.write().take() {
             cache.close();
         }
@@ -860,6 +945,7 @@ impl Torrent {
             info_hash: self.info_hash,
             our_peer_id: shared.peer_id,
             listen_port: shared.listen_port,
+            connections_limit: shared.config.connections_limit,
             disable_upload: shared.config.disable_upload,
             disable_pex: shared.config.disable_pex,
             dl_limiter: shared.dl_limiter.clone(),
@@ -897,11 +983,144 @@ impl Torrent {
         let cancel = self.closed.clone();
 
         tokio::spawn(async move {
+            const MAX_PENDING_PEERS: usize = 1000;
             let failed_until: Arc<Mutex<HashMap<SocketAddr, Instant>>> =
                 Arc::new(Mutex::new(HashMap::new()));
+            let dial_notify = Arc::new(Notify::new());
             let mut seen_recent: HashSet<SocketAddr> = HashSet::new();
+            let mut pending_queue: VecDeque<SocketAddr> = VecDeque::new();
             let mut clear_timer = tokio::time::interval(Duration::from_secs(60));
             clear_timer.tick().await;
+            let mut drain_timer = tokio::time::interval(Duration::from_millis(50));
+            drain_timer.tick().await;
+
+            let spawn_dial = |addr: SocketAddr,
+                              t2: Arc<Torrent>,
+                              s2: Arc<EngineShared>,
+                              fu: Arc<Mutex<HashMap<SocketAddr, Instant>>>,
+                              dn: Arc<Notify>,
+                              tor_permit: tokio::sync::OwnedSemaphorePermit,
+                              global_permit: tokio::sync::OwnedSemaphorePermit| {
+                t2.active_conns.lock().insert(addr);
+                t2.stats.half_open_peers.fetch_add(1, Ordering::Relaxed);
+
+                tokio::spawn(async move {
+                    let force_enc = s2.config.force_encrypt;
+                    let stream_res = connect_peer_transport(addr, &s2).await;
+                    let stream_res = match stream_res {
+                        Ok(raw) if force_enc => {
+                            match crate::engine::mse::handshake_initiator(
+                                raw,
+                                t2.info_hash,
+                                crate::engine::mse::CRYPTO_RC4,
+                            )
+                            .await
+                            {
+                                Ok(mse) => Ok(PeerStream::Mse(Box::new(mse))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        other => other,
+                    };
+                    t2.stats.half_open_peers.fetch_sub(1, Ordering::Relaxed);
+                    drop(tor_permit);
+                    drop(global_permit);
+                    dn.notify_one();
+
+                    match stream_res {
+                        Ok(stream) => {
+                            let bytes_before = t2.stats.bytes_read.load(Ordering::Relaxed);
+                            let ctx = t2.make_peer_context(&s2);
+                            if let Err(e) = run_peer_session(stream, addr, None, ctx).await {
+                                let msg = e.to_string();
+                                let bytes_after = t2.stats.bytes_read.load(Ordering::Relaxed);
+                                let eof_before_data = bytes_after == bytes_before
+                                    && (msg.contains("early eof")
+                                        || msg.contains("reset")
+                                        || msg.contains("broken pipe"));
+                                if !force_enc && eof_before_data {
+                                    // Retry once with BEP 8 MSE/PE for seeders requiring encryption.
+                                    let mut mse_ok = false;
+                                    if let Ok(raw2) = connect_peer_transport(addr, &s2).await
+                                        && let Ok(mse) = crate::engine::mse::handshake_initiator(
+                                            raw2,
+                                            t2.info_hash,
+                                            crate::engine::mse::CRYPTO_PLAINTEXT
+                                                | crate::engine::mse::CRYPTO_RC4,
+                                        )
+                                        .await
+                                    {
+                                        mse_ok = true;
+                                        let ctx2 = t2.make_peer_context(&s2);
+                                        if let Err(e2) = run_peer_session(
+                                            PeerStream::Mse(Box::new(mse)),
+                                            addr,
+                                            None,
+                                            ctx2,
+                                        )
+                                        .await
+                                        {
+                                            tracing::debug!("peer {addr} MSE session ended: {e2}");
+                                        }
+                                    }
+                                    if !mse_ok {
+                                        fu.lock()
+                                            .insert(addr, Instant::now() + Duration::from_secs(90));
+                                    }
+                                } else {
+                                    tracing::debug!("peer {addr} session ended: {msg}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::trace!("dial {addr} failed: {e}");
+                            fu.lock()
+                                .insert(addr, Instant::now() + Duration::from_secs(90));
+                        }
+                    }
+                    t2.active_conns.lock().remove(&addr);
+                    dn.notify_one();
+                });
+            };
+
+            let try_drain = |pq: &mut VecDeque<SocketAddr>| {
+                while !pq.is_empty()
+                    && (this.stats.active_peers.load(Ordering::Relaxed) as usize)
+                        < shared.config.connections_limit
+                {
+                    let Ok(tor_permit) = Arc::clone(&this.half_open_sem).try_acquire_owned() else {
+                        break;
+                    };
+                    let Ok(global_permit) =
+                        Arc::clone(&shared.total_half_open).try_acquire_owned()
+                    else {
+                        drop(tor_permit);
+                        break;
+                    };
+                    let Some(addr) = pq.pop_front() else {
+                        drop(tor_permit);
+                        drop(global_permit);
+                        break;
+                    };
+                    if this.active_conns.lock().contains(&addr) {
+                        drop(tor_permit);
+                        drop(global_permit);
+                        continue;
+                    }
+                    spawn_dial(
+                        addr,
+                        Arc::clone(&this),
+                        Arc::clone(&shared),
+                        Arc::clone(&failed_until),
+                        Arc::clone(&dial_notify),
+                        tor_permit,
+                        global_permit,
+                    );
+                }
+                this.stats
+                    .pending_peers
+                    .store(pq.len() as i32, Ordering::Relaxed);
+            };
 
             loop {
                 tokio::select! {
@@ -910,6 +1129,12 @@ impl Torrent {
                         let now = Instant::now();
                         seen_recent.clear();
                         failed_until.lock().retain(|_, exp| *exp > now);
+                    }
+                    _ = dial_notify.notified(), if !pending_queue.is_empty() => {
+                        try_drain(&mut pending_queue);
+                    }
+                    _ = drain_timer.tick(), if !pending_queue.is_empty() => {
+                        try_drain(&mut pending_queue);
                     }
                     maybe_addr = peer_rx.recv() => {
                         let Some(addr) = maybe_addr else { return };
@@ -932,102 +1157,10 @@ impl Torrent {
                         }
                         this.stats.total_peers.fetch_add(1, Ordering::Relaxed);
 
-                        if this.stats.active_peers.load(Ordering::Relaxed) as usize
-                            >= shared.config.connections_limit
-                        {
-                            this.stats.pending_peers.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                        if pending_queue.len() < MAX_PENDING_PEERS {
+                            pending_queue.push_back(addr);
                         }
-
-                        // Acquire per-torrent (50) and global (500) half-open connection permits.
-                        let Ok(tor_permit) = Arc::clone(&this.half_open_sem).try_acquire_owned() else {
-                            continue;
-                        };
-                        let Ok(global_permit) = Arc::clone(&shared.total_half_open).try_acquire_owned() else {
-                            continue;
-                        };
-
-                        let t2 = Arc::clone(&this);
-                        let s2 = Arc::clone(&shared);
-                        let fu = Arc::clone(&failed_until);
-                        t2.active_conns.lock().insert(addr);
-                        t2.stats.half_open_peers.fetch_add(1, Ordering::Relaxed);
-
-                        tokio::spawn(async move {
-                            let force_enc = s2.config.force_encrypt;
-                            let stream_res = connect_peer_transport(addr, &s2).await;
-                            let stream_res = match stream_res {
-                                Ok(raw) if force_enc => {
-                                    match crate::engine::mse::handshake_initiator(
-                                        raw,
-                                        t2.info_hash,
-                                        crate::engine::mse::CRYPTO_RC4,
-                                    )
-                                    .await
-                                    {
-                                        Ok(mse) => Ok(PeerStream::Mse(Box::new(mse))),
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                other => other,
-                            };
-                            t2.stats.half_open_peers.fetch_sub(1, Ordering::Relaxed);
-                            drop(tor_permit);
-                            drop(global_permit);
-
-                            match stream_res {
-                                Ok(stream) => {
-                                    let bytes_before = t2.stats.bytes_read.load(Ordering::Relaxed);
-                                    let ctx = t2.make_peer_context(&s2);
-                                    if let Err(e) = run_peer_session(stream, addr, None, ctx).await {
-                                        let msg = e.to_string();
-                                        let bytes_after = t2.stats.bytes_read.load(Ordering::Relaxed);
-                                        let eof_before_data = bytes_after == bytes_before
-                                            && (msg.contains("early eof")
-                                                || msg.contains("reset")
-                                                || msg.contains("broken pipe"));
-                                        if !force_enc && eof_before_data {
-                                            // Retry once with BEP 8 MSE/PE for seeders requiring encryption.
-                                            let mut mse_ok = false;
-                                            if let Ok(raw2) = connect_peer_transport(addr, &s2).await
-                                                && let Ok(mse) = crate::engine::mse::handshake_initiator(
-                                                    raw2,
-                                                    t2.info_hash,
-                                                    crate::engine::mse::CRYPTO_PLAINTEXT
-                                                        | crate::engine::mse::CRYPTO_RC4,
-                                                )
-                                                .await
-                                            {
-                                                mse_ok = true;
-                                                let ctx2 = t2.make_peer_context(&s2);
-                                                if let Err(e2) = run_peer_session(
-                                                    PeerStream::Mse(Box::new(mse)),
-                                                    addr,
-                                                    None,
-                                                    ctx2,
-                                                )
-                                                .await
-                                                {
-                                                    tracing::debug!(
-                                                        "peer {addr} MSE session ended: {e2}"
-                                                    );
-                                                }
-                                            }
-                                            if !mse_ok {
-                                                fu.lock().insert(addr, Instant::now() + Duration::from_secs(90));
-                                            }
-                                        } else {
-                                            tracing::debug!("peer {addr} session ended: {msg}");
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::trace!("dial {addr} failed: {e}");
-                                    fu.lock().insert(addr, Instant::now() + Duration::from_secs(90));
-                                }
-                            }
-                            t2.active_conns.lock().remove(&addr);
-                        });
+                        try_drain(&mut pending_queue);
                     }
                 }
             }
@@ -1082,7 +1215,7 @@ impl Torrent {
                         downloaded,
                         left,
                         event,
-                        numwant: 80,
+                        numwant: 200,
                     };
                     event = AnnounceEvent::None;
 
@@ -1176,7 +1309,7 @@ impl Torrent {
         let this = Arc::clone(self);
         let cancel = self.closed.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -1208,7 +1341,7 @@ impl Torrent {
             }
         }
 
-        {
+        let cur_stat = {
             let mut f = self.fields.lock();
             if self.meta.read().is_some() {
                 let now = Instant::now();
@@ -1221,22 +1354,25 @@ impl Torrent {
                 f.last_bytes_written = bw;
                 f.last_speed_time = now;
                 if let Some(ref c) = cache {
-                    f.preloaded_bytes = c.get_state().filled;
+                    f.preloaded_bytes = c.live_filled();
                 }
             } else {
                 f.download_speed = 0.0;
                 f.upload_speed = 0.0;
             }
-        }
+            f.stat
+        };
 
-        if let Some(ref c) = cache {
+        if let Some(ref c) = cache
+            && cur_stat != TorrentStat::TorrentPreload
+        {
             c.adjust_ra(16 << 20);
         }
     }
 }
 
 async fn connect_peer_transport(addr: SocketAddr, shared: &EngineShared) -> Result<PeerStream> {
-    let dial_timeout = Duration::from_secs(6);
+    let dial_timeout = Duration::from_millis(3500);
     // If peer proxy is configured, always route peer traffic over proxied TCP.
     let use_proxy = shared
         .config
@@ -1280,6 +1416,41 @@ fn raw_file_stats(meta: &TorrentMetaInfo) -> Vec<TorrentFileStat> {
             length: f.length as i64,
         })
         .collect()
+}
+
+/// RAII guard for `TorrentStat::TorrentPreload` lifecycle.
+///
+/// Cancels preload readers and restores `TorrentWorking` on drop (including HTTP disconnects).
+pub struct PreloadGuard {
+    torr: Arc<Torrent>,
+    cancel: CancellationToken,
+    disconnect_secs: u64,
+}
+
+impl PreloadGuard {
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn set_preload_size(&self, size: i64) {
+        self.torr.fields.lock().preload_size = size;
+    }
+}
+
+impl Drop for PreloadGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        {
+            let mut f = self.torr.fields.lock();
+            if f.stat == TorrentStat::TorrentPreload {
+                f.stat = TorrentStat::TorrentWorking;
+            }
+            f.bit_rate.clear();
+            f.duration_seconds = 0.0;
+        }
+        self.torr
+            .add_expired_time(Duration::from_secs(self.disconnect_secs));
+    }
 }
 
 /// Global counter for active streams (matching Go `GetActiveStreams`).

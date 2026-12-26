@@ -18,7 +18,7 @@ pub use config::{
     TorrentDbRecord, TorrentStore,
 };
 pub use engine::{
-    AnnounceEvent, AnnounceParams, AnnounceResponse, BtServer, StreamGuard, Torrent,
+    AnnounceEvent, AnnounceParams, AnnounceResponse, BtServer, PreloadGuard, StreamGuard, Torrent,
     TorrentManager, TrackerClient, active_streams,
 };
 pub use link::{

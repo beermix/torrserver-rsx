@@ -1091,6 +1091,8 @@ impl WebBackend for RealBackend {
         self.store.set_btsets(bt_sets.clone());
         let old_cfg = BtConfig::from_settings(&prev, &self.args, &self.config.path);
         let new_bt_cfg = BtConfig::from_settings(&bt_sets, &self.args, &self.config.path);
+        // Apply hot fields (responsive_mode, preload_cache, torrent_disconnect_timeout) synchronously.
+        self.bt.set_hot_config(new_bt_cfg.clone());
         let bt_changed = old_cfg.cache_size != new_bt_cfg.cache_size
             || old_cfg.use_disk != new_bt_cfg.use_disk
             || old_cfg.torrents_save_path != new_bt_cfg.torrents_save_path
@@ -1197,6 +1199,11 @@ impl WebBackend for RealBackend {
                         bt.save_torrent_to_db(&t).await;
                     }
                 });
+            } else {
+                let t = Arc::clone(&torr);
+                tokio::spawn(async move {
+                    let _ = t.got_info().await;
+                });
             }
 
             Ok(initial_dto)
@@ -1259,25 +1266,148 @@ impl WebBackend for RealBackend {
                 .get_or_activate_torrent(&hash)
                 .await
                 .ok_or_else(|| anyhow::anyhow!("torrent not found"))?;
+            if !torr.got_info_timeout(Some(Duration::from_secs(60))).await {
+                anyhow::bail!("torrent connection timeout");
+            }
             if file_id >= ID_BASE_BDMV {
                 if let Some(entry) = self.disc.find_virtual_entry(&hash, file_id) {
-                    // Warm head of first segment and tail of last segment for virtual discs.
-                    let head_info = entry
-                        .segs
-                        .first()
-                        .and_then(|s| s.extents.first().map(|e| (e.file_path.clone(), e.offset + s.clip_start_byte)));
-                    let tail_info = entry
-                        .segs
-                        .last()
-                        .and_then(|s| s.extents.last().map(|e| (e.file_path.clone(), e.offset + e.length)));
-                    let src = BtTorrentFileSource::new(Arc::clone(&torr));
-                    if let Some((path, off)) = head_info {
-                        let _ = src.read_range(&path, off, 256 * 1024).await;
+                    let cfg = self.bt.config();
+                    let raw_size =
+                        ((cfg.cache_size as f64) * (cfg.preload_cache as f64) / 100.0) as i64;
+                    let mut size = raw_size.min(cfg.cache_size);
+                    if size <= 0 {
+                        return Ok(());
                     }
-                    if let Some((path, end)) = tail_info {
-                        let off = end.saturating_sub(256 * 1024);
-                        let _ = src.read_range(&path, off, 256 * 1024).await;
+
+                    let handle = tokio::runtime::Handle::current();
+                    let responsive = self.store.btsets().responsive_mode;
+                    let piece_len = torr
+                        .meta()
+                        .map(|m| m.piece_length)
+                        .unwrap_or(8 << 20);
+
+                    // Compute virtual stream length via lightweight reader open (no swarm I/O).
+                    let probe_opener: Arc<dyn FileOpener> = Arc::new(BtFileOpener {
+                        torr: Arc::clone(&torr),
+                        handle: handle.clone(),
+                        cancel: CancellationToken::new(),
+                    });
+                    let virtual_len = {
+                        let mut r = open_virtual_reader_with_options(
+                            probe_opener,
+                            &entry,
+                            responsive,
+                            0,
+                            None,
+                        )?;
+                        let len = r.len();
+                        let _ = r.close();
+                        len
+                    };
+                    if virtual_len == 0 {
+                        return Ok(());
                     }
+                    if (size as u64) > virtual_len {
+                        size = virtual_len as i64;
+                    }
+
+                    let Some(guard) = torr.begin_preload(size) else {
+                        return Ok(());
+                    };
+                    let cancel = guard.cancel_token();
+
+                    let start_end = piece_len.max(8 << 20);
+                    let head_end = if (size as u64) > start_end {
+                        (size as u64) - start_end
+                    } else {
+                        size as u64
+                    }
+                    .min(virtual_len);
+                    let tail_start = virtual_len.saturating_sub(start_end);
+
+                    let tail_handle = if tail_start > head_end {
+                        let t_tail = Arc::clone(&torr);
+                        let e_tail = entry.clone();
+                        let h_tail = handle.clone();
+                        let c_tail = cancel.clone();
+                        Some(tokio::task::spawn_blocking(move || {
+                            if c_tail.is_cancelled() {
+                                return;
+                            }
+                            let opener: Arc<dyn FileOpener> = Arc::new(BtFileOpener {
+                                torr: t_tail,
+                                handle: h_tail,
+                                cancel: c_tail.clone(),
+                            });
+                            let Ok(mut r) = open_virtual_reader_with_options(
+                                opener,
+                                &e_tail,
+                                responsive,
+                                0,
+                                None,
+                            ) else {
+                                return;
+                            };
+                            if r.seek(SeekFrom::Start(tail_start)).is_err() {
+                                let _ = r.close();
+                                return;
+                            }
+                            let mut off = tail_start;
+                            let mut tmp = vec![0u8; 32_768];
+                            while off < virtual_len && !c_tail.is_cancelled() {
+                                match r.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => off += n as u64,
+                                }
+                            }
+                            let _ = r.close();
+                        }))
+                    } else {
+                        None
+                    };
+
+                    let head_ra = {
+                        let ra = piece_len.saturating_mul(4);
+                        if head_end < ra { 0 } else { ra }
+                    };
+                    let t_head = Arc::clone(&torr);
+                    let e_head = entry;
+                    let h_head = handle;
+                    let c_head = cancel;
+                    let head_handle = tokio::task::spawn_blocking(move || {
+                        if c_head.is_cancelled() {
+                            return;
+                        }
+                        let opener: Arc<dyn FileOpener> = Arc::new(BtFileOpener {
+                            torr: t_head,
+                            handle: h_head,
+                            cancel: c_head.clone(),
+                        });
+                        let Ok(mut r) = open_virtual_reader_with_options(
+                            opener,
+                            &e_head,
+                            responsive,
+                            head_ra,
+                            None,
+                        ) else {
+                            return;
+                        };
+                        let mut off = 0u64;
+                        let mut tmp = vec![0u8; 32_768];
+                        while off < head_end && !c_head.is_cancelled() {
+                            match r.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => off += n as u64,
+                            }
+                        }
+                        let _ = r.close();
+                    });
+
+                    let _ = head_handle.await;
+                    if let Some(h) = tail_handle {
+                        let _ = h.await;
+                    }
+                    drop(guard);
                     return Ok(());
                 }
             }
@@ -1298,7 +1428,7 @@ impl WebBackend for RealBackend {
             let Some(t) = self.bt.get_or_activate_torrent(&hash).await else {
                 return false;
             };
-            t.wait_info(Some(timeout)).await
+            t.got_info_timeout(Some(timeout)).await
         })
     }
 

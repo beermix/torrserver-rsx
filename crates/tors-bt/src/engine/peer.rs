@@ -2,14 +2,14 @@
 //! BEP 3 (Core), BEP 6 (Fast), BEP 10 (Extended Handshake), BEP 9 (`ut_metadata`),
 //! BEP 11 (`ut_pex`), pipelined block requests, upload seeding, and rate limiting.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
@@ -30,7 +30,12 @@ use crate::engine::scheduler::{BlockRequest, MetadataAssembler, PieceScheduler, 
 use crate::link::{InfoHash, TorrentMetaInfo};
 use crate::utils::TokenBucket;
 
-const MAX_INFLIGHT_REQUESTS: usize = 24;
+const MAX_INFLIGHT_REQUESTS: usize = 128;
+const MIN_INFLIGHT_REQUESTS: usize = 8;
+const INITIAL_INFLIGHT_REQUESTS: usize = 16;
+const INFLIGHT_CANCEL_TIMEOUT: Duration = Duration::from_secs(6);
+const CHOKE_EVICT_AFTER: Duration = Duration::from_secs(30);
+const SNUB_EVICT_AFTER: Duration = Duration::from_secs(15);
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024;
 const CLIENT_VERSION: &str = "qBittorrent/4.3.9";
 
@@ -143,6 +148,7 @@ pub struct PeerContext {
     pub info_hash: InfoHash,
     pub our_peer_id: [u8; 20],
     pub listen_port: u16,
+    pub connections_limit: usize,
     pub disable_upload: bool,
     pub disable_pex: bool,
     pub dl_limiter: Option<Arc<TokenBucket>>,
@@ -275,14 +281,21 @@ pub async fn run_peer_session(
     let mut peer_raw_bitfield: Option<Vec<u8>> = None;
     let mut peer_have_all = false;
     let mut pending_haves: Vec<u32> = Vec::new();
-    let mut peer_inflight: HashSet<BlockRequest> = HashSet::new();
+    let mut peer_inflight: HashMap<BlockRequest, Instant> = HashMap::new();
     let mut peer_reqq: usize = MAX_INFLIGHT_REQUESTS;
     let mut metadata_requested = false;
+    let mut write_batch: Vec<u8> = Vec::with_capacity(4096);
+    let mut ewma_bps: f64 = 0.0;
+    let mut bytes_since_ewma: usize = 0;
+    let mut last_ewma_at = Instant::now();
+    let mut last_useful_block_at = Instant::now();
+    let mut choked_since: Option<Instant> = Some(Instant::now());
+    let mut timed_out_cancels: u64 = 0;
 
     let mut have_rx = ctx.have_tx.subscribe();
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(90));
     keepalive_interval.tick().await;
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(250));
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(150));
     tick_interval.tick().await;
 
     let mut frame_reader = FrameReader::new();
@@ -331,24 +344,94 @@ pub async fn run_peer_session(
             }
         }
 
-        // Update interest & pipeline block requests.
+        // Record scheduler work version BEFORE checking cancel/interest/pick_blocks to avoid lost wakeups.
+        let work_ver = active_guard.sched.as_ref().map(|s| s.work_version());
+
+        // Cancel stale or timed-out in-flight requests, then update interest & pipeline block requests.
         if let Some(ref sched) = active_guard.sched {
+            let now = Instant::now();
+            let ewma_dt = now.duration_since(last_ewma_at).as_secs_f64();
+            if ewma_dt >= 0.25 {
+                let inst_bps = (bytes_since_ewma as f64) / ewma_dt;
+                ewma_bps = if ewma_bps == 0.0 {
+                    inst_bps
+                } else {
+                    0.65 * ewma_bps + 0.35 * inst_bps
+                };
+                bytes_since_ewma = 0;
+                last_ewma_at = now;
+                if ewma_bps > 0.0 {
+                    sched.report_peer_speed(ctx.peer_id_num, ewma_bps);
+                }
+            }
+
+            // Evict useless/snubbed/long-choked peers when healthy candidates are waiting.
+            if ctx.connections_limit > 0
+                && ctx.stats.pending_peers.load(Ordering::Relaxed) > 0
+                && (ctx.stats.active_peers.load(Ordering::Relaxed) as usize)
+                    >= (ctx.connections_limit * 9) / 10
+            {
+                let choked_too_long = choked_since
+                    .is_some_and(|t| now.duration_since(t) >= CHOKE_EVICT_AFTER);
+                let snubbed = am_interested
+                    && !peer_choking
+                    && timed_out_cancels > 0
+                    && now.duration_since(last_useful_block_at) >= SNUB_EVICT_AFTER;
+                if choked_too_long || snubbed {
+                    tracing::debug!(
+                        "evicting {} peer {remote_addr} to free slot for pending peers",
+                        if choked_too_long { "choked" } else { "snubbed" }
+                    );
+                    return Ok(());
+                }
+            }
+
+            write_batch.clear();
+            if !peer_inflight.is_empty() {
+                let to_cancel: Vec<(BlockRequest, bool)> = peer_inflight
+                    .iter()
+                    .filter_map(|(req, sent_at)| {
+                        let stale = sched.should_cancel_block(req);
+                        let timed_out = now.duration_since(*sent_at) >= INFLIGHT_CANCEL_TIMEOUT;
+                        if stale || timed_out {
+                            Some((*req, timed_out && !stale))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (req, was_timeout) in to_cancel {
+                    peer_inflight.remove(&req);
+                    sched.release_single_block(ctx.peer_id_num, &req);
+                    if was_timeout {
+                        timed_out_cancels += 1;
+                    }
+                    let wire_req = Request::new(req.piece, req.begin, req.length);
+                    let sz = Message::Cancel(wire_req).serialize(&mut out_buf, &|| peer_ext_ids)?;
+                    write_batch.extend_from_slice(&out_buf[..sz]);
+                }
+            }
+
             let want = sched.is_interested_in(&peer_has);
             if want && !am_interested {
                 let sz = Message::Interested.serialize(&mut out_buf, &|| peer_ext_ids)?;
-                stream.write_all(&out_buf[..sz]).await?;
-                stream.flush().await?;
+                write_batch.extend_from_slice(&out_buf[..sz]);
                 am_interested = true;
             } else if !want && am_interested {
                 let sz = Message::NotInterested.serialize(&mut out_buf, &|| peer_ext_ids)?;
-                stream.write_all(&out_buf[..sz]).await?;
-                stream.flush().await?;
+                write_batch.extend_from_slice(&out_buf[..sz]);
                 am_interested = false;
             }
 
             if !peer_choking && am_interested {
                 let cap = peer_reqq.min(MAX_INFLIGHT_REQUESTS);
-                let avail_slots = cap.saturating_sub(peer_inflight.len());
+                let target_depth = if ewma_bps <= 0.0 {
+                    INITIAL_INFLIGHT_REQUESTS.min(cap)
+                } else {
+                    (((ewma_bps * 0.15) / (BLOCK_SIZE as f64)).round() as usize)
+                        .clamp(MIN_INFLIGHT_REQUESTS, cap)
+                };
+                let avail_slots = target_depth.saturating_sub(peer_inflight.len());
                 if avail_slots > 0 {
                     let blocks = sched.pick_blocks(
                         ctx.peer_id_num,
@@ -356,21 +439,22 @@ pub async fn run_peer_session(
                         &peer_inflight,
                         avail_slots,
                     );
-                    if !blocks.is_empty() {
-                        for b in blocks {
-                            let req = Request::new(b.piece, b.begin, b.length);
-                            let sz =
-                                Message::Request(req).serialize(&mut out_buf, &|| peer_ext_ids)?;
-                            stream.write_all(&out_buf[..sz]).await?;
-                            peer_inflight.insert(b);
-                        }
-                        stream.flush().await?;
+                    for b in blocks {
+                        let req = Request::new(b.piece, b.begin, b.length);
+                        let sz = Message::Request(req).serialize(&mut out_buf, &|| peer_ext_ids)?;
+                        write_batch.extend_from_slice(&out_buf[..sz]);
+                        peer_inflight.insert(b, now);
                     }
                 }
             }
+
+            if !write_batch.is_empty() {
+                stream.write_all(&write_batch).await?;
+                stream.flush().await?;
+            }
         }
 
-        let work_notify = active_guard.sched.as_ref().map(|s| s.work_notifier());
+        let work_sched = active_guard.sched.clone();
 
         tokio::select! {
             _ = ctx.cancel.cancelled() => return Ok(()),
@@ -378,8 +462,15 @@ pub async fn run_peer_session(
                 continue;
             }
             _ = async {
-                if let Some(ref n) = work_notify {
-                    n.notified().await;
+                if let Some(ref s) = work_sched {
+                    let n = s.work_notifier();
+                    let fut = n.notified();
+                    tokio::pin!(fut);
+                    fut.as_mut().enable();
+                    if Some(s.work_version()) != work_ver {
+                        return;
+                    }
+                    fut.await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -460,6 +551,7 @@ pub async fn run_peer_session(
                     Message::KeepAlive => {}
                     Message::Choke => {
                         peer_choking = true;
+                        choked_since.get_or_insert_with(Instant::now);
                         peer_inflight.clear();
                         if let Some(ref sched) = active_guard.sched {
                             sched.release_peer_inflight(ctx.peer_id_num);
@@ -467,6 +559,8 @@ pub async fn run_peer_session(
                     }
                     Message::Unchoke => {
                         peer_choking = false;
+                        choked_since = None;
+                        last_useful_block_at = Instant::now();
                     }
                     Message::Interested | Message::NotInterested => {}
                     Message::Have(piece_idx) => {
@@ -488,6 +582,8 @@ pub async fn run_peer_session(
                     Message::Piece(piece) => {
                         let (b0, b1) = piece.data();
                         let total_data_len = b0.len() + b1.len();
+                        bytes_since_ewma += total_data_len;
+                        last_useful_block_at = Instant::now();
                         if let Some(ref limiter) = ctx.dl_limiter {
                             limiter.consume(total_data_len).await;
                         }
@@ -557,7 +653,7 @@ pub async fn run_peer_session(
                             if let Some(reqq) = ehs.reqq
                                 && reqq > 0
                             {
-                                peer_reqq = (reqq as usize).clamp(4, 64);
+                                peer_reqq = (reqq as usize).clamp(16, MAX_INFLIGHT_REQUESTS);
                             }
                             if let Some(msize) = ehs.metadata_size {
                                 ctx.metadata_assembler.set_total_size(msize as usize);
