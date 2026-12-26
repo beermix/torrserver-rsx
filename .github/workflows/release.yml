@@ -9,7 +9,11 @@ on:
       tag:
         description: 'Release tag to build and upload to'
         required: true
-        default: 'v1.0.0'
+      only_macos:
+        description: 'Build and upload macOS binaries only (merges checksums.txt)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -17,6 +21,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.asset }})
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.only_macos }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,17 +43,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin: torrserver.exe
             asset: torrserver-rsx-windows-amd64.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            bin: torrserver
-            asset: torrserver-rsx-darwin-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bin: torrserver
-            asset: torrserver-rsx-darwin-amd64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,32 +66,116 @@ jobs:
           mkdir -p out
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "out/${{ matrix.asset }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
 
+  build-macos:
+    name: Build (macOS arm64 + amd64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build arm64 & amd64 release binaries
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Stage artifacts
+        shell: bash
+        run: |
+          mkdir -p out
+          cp target/aarch64-apple-darwin/release/torrserver out/torrserver-rsx-darwin-arm64
+          cp target/x86_64-apple-darwin/release/torrserver out/torrserver-rsx-darwin-amd64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: torrserver-rsx-darwin
+          path: out/torrserver-rsx-darwin-*
+
   publish:
     name: Upload to GitHub Release
-    needs: build
+    needs: [build, build-macos]
+    if: ${{ always() && (needs.build.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+
+      - name: Warn on missing platforms
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+        run: |
+          if [ "$BUILD_RESULT" != "success" ] && [ "$BUILD_RESULT" != "skipped" ]; then
+            echo "::warning::Linux/Windows matrix finished with status: $BUILD_RESULT. Check artifacts."
+          fi
+          if [ "$MACOS_RESULT" != "success" ] && [ "$MACOS_RESULT" != "skipped" ]; then
+            echo "::warning::macOS build finished with status: $MACOS_RESULT. Re-run with workflow_dispatch (only_macos=true) to backfill darwin binaries."
+          fi
 
       - name: Upload assets and merged checksums
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           cd dist
-          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GH_REPO" --title "$TAG (MatriX.153-rs)" --notes "Automated release build."
+          shopt -s nullglob
+          assets=(torrserver-rsx-*)
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "::error::No release artifacts found to upload."
+            exit 1
           fi
+
+          if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GH_REPO" --title "$TAG (MatriX.153-rs)" --generate-notes
+          fi
+
           chmod +x torrserver-rsx-linux-* torrserver-rsx-darwin-* 2>/dev/null || true
-          sha256sum torrserver-rsx-* > checksums.txt
-          gh release upload "$TAG" --repo "$GH_REPO" torrserver-rsx-* checksums.txt --clobber
+
+          # Merge new checksums with any existing checksums.txt in the release
+          gh release download "$TAG" --repo "$GH_REPO" --pattern "checksums.txt" --output /tmp/old_checksums.txt 2>/dev/null || touch /tmp/old_checksums.txt
+          sha256sum "${assets[@]}" > /tmp/new_checksums.txt
+          python3 - "${assets[@]}" <<'PY'
+          import sys
+          updated = set(sys.argv[1:])
+          entries = {}
+          for path in ("/tmp/old_checksums.txt", "/tmp/new_checksums.txt"):
+              try:
+                  with open(path, "r", encoding="utf-8") as f:
+                      for line in f:
+                          line = line.strip()
+                          if not line:
+                              continue
+                          parts = line.split(None, 1)
+                          if len(parts) != 2:
+                              continue
+                          digest, name = parts
+                          name = name.lstrip("*./")
+                          if path == "/tmp/old_checksums.txt" and name in updated:
+                              continue
+                          entries[name] = digest
+              except FileNotFoundError:
+                  pass
+          with open("checksums.txt", "w", encoding="utf-8", newline="\n") as out:
+              for name in sorted(entries):
+                  out.write(f"{entries[name]}  {name}\n")
+          PY
+
+          gh release upload "$TAG" --repo "$GH_REPO" "${assets[@]}" checksums.txt --clobber
