@@ -1,0 +1,104 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tors-settings",
+    "crates/tors-bt",
+    "crates/tors-disc",
+    "crates/tors-media",
+    "crates/tors-discovery",
+    "crates/tors-integrations",
+    "crates/tors-web",
+    "crates/tors-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+# Internal crates
+tors-settings = { path = "crates/tors-settings" }
+tors-bt = { path = "crates/tors-bt" }
+tors-disc = { path = "crates/tors-disc" }
+tors-media = { path = "crates/tors-media" }
+tors-discovery = { path = "crates/tors-discovery" }
+tors-integrations = { path = "crates/tors-integrations" }
+tors-web = { path = "crates/tors-web" }
+
+# Async & web
+tokio = { version = "1.55", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "codec"] }
+axum = { version = "0.8", features = ["multipart", "ws"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "fs"] }
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+
+# Pure-Rust TLS & HTTP client
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-pki-types = "1"
+rustls-rustcrypto = "=0.1.0-pre.0"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
+webpki-roots = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "socks", "stream"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+
+# Storage & serialization
+redb = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = "0.43"
+base64 = "0.23"
+hex = "0.4"
+url = "2.5"
+urlencoding = "2"
+
+# BitTorrent pure-Rust sub-crates
+librqbit-core = { version = "9.1", default-features = false }
+librqbit-bencode = { version = "9.1" }
+librqbit-buffers = { version = "9.1" }
+librqbit-peer-protocol = { version = "9.1" }
+librqbit-dht = { version = "9.1" }
+librqbit-utp = { version = "0.7" }
+
+# Crypto / hashing / encoding
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+rand = "0.10"
+getrandom = "0.4"
+ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
+
+# Utilities
+clap = { version = "4.6", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+strsim = "0.11"
+rust-stemmers = "2"
+rust-embed = { version = "8", features = ["mime-guess", "include-exclude"] }
+mime_guess = "2"
+parking_lot = "0.13"
+dashmap = "6"
+percent-encoding = "2"
+time = "0.3"
+ipnet = "2"
+socket2 = { version = "0.6", features = ["all"] }
+encoding_rs = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,1305 @@
+//! Active `Torrent` lifecycle: metadata resolution (`wait_info`/`got_info`),
+//! tracker/DHT/PEX/LPD peer management, streaming readers, preload, read_file,
+//! status (`status()` 0ms and `status_wait(timeout)`), and expiration watchdog.
+
+use std::collections::{HashMap, HashSet};
+use std::io::SeekFrom;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use librqbit_dht::Dht;
+use librqbit_peer_protocol::Handshake;
+use librqbit_utp::UtpSocketUdp;
+use parking_lot::{Mutex, RwLock};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::cache::{Cache, CacheStorage, TorrReader};
+use crate::config::{BtConfig, DiscResolver};
+use crate::engine::lpd::LpdService;
+use crate::engine::peer::{PeerContext, PeerStream, run_peer_session};
+use crate::engine::proxy::dial_peer_tcp;
+use crate::engine::scheduler::{MetadataAssembler, PieceScheduler, TorrentStats};
+use crate::engine::tracker::{AnnounceEvent, AnnounceParams, TrackerClient};
+use crate::link::{InfoHash, TorrentFileInfo, TorrentMetaInfo, TorrentSpec};
+use crate::state::{CacheState, TorrentFileStat, TorrentStat, TorrentStatus};
+use crate::torrshash::{self, Tag, TorrsHash};
+use crate::utils::{IpBlocklist, TokenBucket};
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Shared runtime services owned by `BtServer` and passed into each `Torrent`.
+pub(crate) struct EngineShared {
+    pub config: BtConfig,
+    pub peer_id: [u8; 20],
+    pub listen_port: u16,
+    pub storage: Arc<CacheStorage>,
+    pub blocklist: Arc<IpBlocklist>,
+    pub tracker_client: Arc<TrackerClient>,
+    pub total_half_open: Arc<Semaphore>,
+    pub dl_limiter: Option<Arc<TokenBucket>>,
+    pub ul_limiter: Option<Arc<TokenBucket>>,
+    pub dht: Option<Dht>,
+    pub utp: Option<Arc<UtpSocketUdp>>,
+    pub lpd: Option<Arc<LpdService>>,
+    pub disc_resolver: Option<Arc<dyn DiscResolver>>,
+    pub on_remove: Arc<dyn Fn(InfoHash) + Send + Sync>,
+}
+
+struct MutableMeta {
+    title: String,
+    category: String,
+    poster: String,
+    data: String,
+    stat: TorrentStat,
+    timestamp: i64,
+    size: i64,
+    download_speed: f64,
+    upload_speed: f64,
+    last_speed_time: Instant,
+    last_bytes_read: i64,
+    last_bytes_written: i64,
+    preload_size: i64,
+    preloaded_bytes: i64,
+    duration_seconds: f64,
+    bit_rate: String,
+    expired_at: Instant,
+}
+
+/// An active or DB-backed torrent managed by `BtServer`.
+pub struct Torrent {
+    info_hash: InfoHash,
+    spec: RwLock<TorrentSpec>,
+    fields: Mutex<MutableMeta>,
+    meta: RwLock<Option<Arc<TorrentMetaInfo>>>,
+    cache: RwLock<Option<Arc<Cache>>>,
+    scheduler: RwLock<Option<Arc<PieceScheduler>>>,
+    stats: Arc<TorrentStats>,
+    metadata_assembler: Arc<MetadataAssembler>,
+    got_info_notify: Arc<Notify>,
+    closed: CancellationToken,
+    peer_tx: mpsc::UnboundedSender<SocketAddr>,
+    have_tx: broadcast::Sender<u32>,
+    half_open_sem: Arc<Semaphore>,
+    next_peer_id: AtomicU64,
+    active_conns: Arc<Mutex<HashSet<SocketAddr>>>,
+    shared: Option<Arc<EngineShared>>,
+}
+
+impl Torrent {
+    /// Creates an inactive DB-only `Torrent` snapshot (`TorrentStat::TorrentInDb`).
+    pub fn from_db_record(record: &crate::config::TorrentDbRecord) -> Arc<Self> {
+        let (peer_tx, _rx) = mpsc::unbounded_channel();
+        let (have_tx, _) = broadcast::channel(64);
+        Arc::new(Self {
+            info_hash: record.info_hash,
+            spec: RwLock::new(record.to_spec()),
+            fields: Mutex::new(MutableMeta {
+                title: record.title.clone(),
+                category: record.category.clone(),
+                poster: record.poster.clone(),
+                data: record.data.clone(),
+                stat: TorrentStat::TorrentInDb,
+                timestamp: record.timestamp,
+                size: record.size,
+                download_speed: 0.0,
+                upload_speed: 0.0,
+                last_speed_time: Instant::now(),
+                last_bytes_read: 0,
+                last_bytes_written: 0,
+                preload_size: 0,
+                preloaded_bytes: 0,
+                duration_seconds: 0.0,
+                bit_rate: String::new(),
+                expired_at: Instant::now() + Duration::from_secs(60),
+            }),
+            meta: RwLock::new(None),
+            cache: RwLock::new(None),
+            scheduler: RwLock::new(None),
+            stats: Arc::new(TorrentStats::default()),
+            metadata_assembler: Arc::new(MetadataAssembler::new(record.info_hash)),
+            got_info_notify: Arc::new(Notify::new()),
+            closed: CancellationToken::new(),
+            peer_tx,
+            have_tx,
+            half_open_sem: Arc::new(Semaphore::new(1)),
+            next_peer_id: AtomicU64::new(1),
+            active_conns: Arc::new(Mutex::new(HashSet::new())),
+            shared: None,
+        })
+    }
+
+    /// Creates and starts an active `Torrent` attached to `EngineShared`.
+    pub(crate) fn start(spec: TorrentSpec, shared: Arc<EngineShared>) -> Result<Arc<Self>> {
+        let info_hash = spec.info_hash;
+        let timeout_secs = shared.config.torrent_disconnect_timeout.clamp(1, 60) as u64;
+        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        let (have_tx, _) = broadcast::channel(256);
+
+        let initial_peers = spec.peer_addrs.clone();
+        let initial_info = spec.info_bytes.clone();
+        let display_name = spec.display_name.clone();
+
+        let torr = Arc::new(Self {
+            info_hash,
+            spec: RwLock::new(spec),
+            fields: Mutex::new(MutableMeta {
+                title: display_name,
+                category: String::new(),
+                poster: String::new(),
+                data: String::new(),
+                stat: TorrentStat::TorrentAdded,
+                timestamp: now_unix(),
+                size: 0,
+                download_speed: 0.0,
+                upload_speed: 0.0,
+                last_speed_time: Instant::now(),
+                last_bytes_read: 0,
+                last_bytes_written: 0,
+                preload_size: 0,
+                preloaded_bytes: 0,
+                duration_seconds: 0.0,
+                bit_rate: String::new(),
+                expired_at: Instant::now() + Duration::from_secs(timeout_secs),
+            }),
+            meta: RwLock::new(None),
+            cache: RwLock::new(None),
+            scheduler: RwLock::new(None),
+            stats: Arc::new(TorrentStats::default()),
+            metadata_assembler: Arc::new(MetadataAssembler::new(info_hash)),
+            got_info_notify: Arc::new(Notify::new()),
+            closed: CancellationToken::new(),
+            peer_tx,
+            have_tx,
+            half_open_sem: Arc::new(Semaphore::new(
+                shared.config.half_open_conns_per_torrent.max(1),
+            )),
+            next_peer_id: AtomicU64::new(1),
+            active_conns: Arc::new(Mutex::new(HashSet::new())),
+            shared: Some(Arc::clone(&shared)),
+        });
+
+        // If `info_bytes` was already provided (.torrent file or DB cache), initialize metadata immediately.
+        if let Some(info_bytes) = initial_info {
+            torr.apply_metadata(info_bytes);
+        }
+
+        // Spawn peer dialer, tracker announcer, DHT lookup, LPD announcer, and watchdog loops.
+        torr.spawn_peer_dialer(peer_rx);
+        torr.spawn_trackers();
+        torr.spawn_dht();
+        torr.spawn_lpd();
+        torr.spawn_watchdog();
+
+        if !initial_peers.is_empty() {
+            torr.add_peers(initial_peers);
+        }
+
+        Ok(torr)
+    }
+
+    pub fn hash(&self) -> InfoHash {
+        self.info_hash
+    }
+
+    pub fn spec(&self) -> TorrentSpec {
+        self.spec.read().clone()
+    }
+
+    pub fn stat(&self) -> TorrentStat {
+        self.fields.lock().stat
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.is_cancelled() || self.fields.lock().stat == TorrentStat::TorrentClosed
+    }
+
+    pub fn meta(&self) -> Option<Arc<TorrentMetaInfo>> {
+        self.meta.read().clone()
+    }
+
+    pub fn cache(&self) -> Option<Arc<Cache>> {
+        self.cache.read().clone()
+    }
+
+    pub fn length(&self) -> i64 {
+        if let Some(m) = self.meta.read().as_ref() {
+            m.total_length as i64
+        } else {
+            self.fields.lock().size
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.fields.lock().title.clone()
+    }
+
+    pub fn set_metadata_fields(
+        &self,
+        title: Option<String>,
+        poster: Option<String>,
+        category: Option<String>,
+        data: Option<String>,
+    ) {
+        let mut f = self.fields.lock();
+        if let Some(t) = title {
+            f.title = t;
+        }
+        if let Some(p) = poster {
+            f.poster = p;
+        }
+        if let Some(c) = category {
+            f.category = c;
+        }
+        if let Some(d) = data {
+            f.data = d;
+        }
+    }
+
+    pub fn set_timestamp(&self, ts: i64) {
+        self.fields.lock().timestamp = ts;
+    }
+
+    pub fn set_size(&self, size: i64) {
+        self.fields.lock().size = size;
+    }
+
+    pub fn add_expired_time(&self, duration: Duration) {
+        let candidate = Instant::now() + duration;
+        let mut f = self.fields.lock();
+        if f.expired_at < candidate {
+            f.expired_at = candidate;
+        }
+    }
+
+    /// Injects discovered peers into the dialer queue.
+    pub fn add_peers(&self, peers: impl IntoIterator<Item = SocketAddr>) {
+        if self.is_closed() {
+            return;
+        }
+        for addr in peers {
+            if let Some(ref shared) = self.shared {
+                if !shared.config.enable_ipv6 && addr.is_ipv6() {
+                    continue;
+                }
+                if shared.blocklist.is_blocked(addr.ip()) {
+                    continue;
+                }
+            }
+            let _ = self.peer_tx.send(addr);
+        }
+    }
+
+    /// Accepts an already-handshaken incoming peer stream from `BtServer`.
+    pub(crate) fn handle_incoming_peer(
+        self: &Arc<Self>,
+        stream: PeerStream,
+        remote_addr: SocketAddr,
+        peer_hs: Handshake,
+    ) {
+        if self.is_closed() {
+            return;
+        }
+        let Some(ref shared) = self.shared else {
+            return;
+        };
+        if self.stats.active_peers.load(Ordering::Relaxed) as usize
+            >= shared.config.connections_limit
+        {
+            return;
+        }
+        let peer_ctx = self.make_peer_context(shared);
+        let active_conns = Arc::clone(&self.active_conns);
+        active_conns.lock().insert(remote_addr);
+        tokio::spawn(async move {
+            let _ = run_peer_session(stream, remote_addr, Some(peer_hs), peer_ctx).await;
+            active_conns.lock().remove(&remote_addr);
+        });
+    }
+
+    /// Applies resolved bencoded `info` bytes, initializing `TorrentMetaInfo`, `Cache`, and `PieceScheduler`.
+    pub(crate) fn apply_metadata(self: &Arc<Self>, info_bytes: Vec<u8>) {
+        if self.meta.read().is_some() || self.is_closed() {
+            return;
+        }
+        let Ok(parsed) = TorrentMetaInfo::from_info_bytes(info_bytes.clone(), Some(self.info_hash))
+        else {
+            return;
+        };
+        let parsed = Arc::new(parsed);
+
+        {
+            let mut spec = self.spec.write();
+            if spec.info_bytes.is_none() {
+                spec.info_bytes = Some(info_bytes);
+            }
+            if spec.display_name.is_empty() {
+                spec.display_name = parsed.name.clone();
+            }
+        }
+        {
+            let mut f = self.fields.lock();
+            if f.title.is_empty() {
+                f.title = parsed.name.clone();
+            }
+            f.size = parsed.total_length as i64;
+        }
+
+        if let Some(ref shared) = self.shared {
+            let cache = shared.storage.open_torrent(
+                self.info_hash,
+                parsed.piece_length,
+                parsed.total_length,
+                &shared.config,
+            );
+            let sched = PieceScheduler::new(
+                Arc::clone(&parsed),
+                Arc::clone(&cache),
+                Arc::clone(&self.stats),
+            );
+            *self.cache.write() = Some(cache);
+            *self.scheduler.write() = Some(sched);
+        }
+
+        *self.meta.write() = Some(parsed);
+        self.got_info_notify.notify_waiters();
+    }
+
+    /// Waits up to `timeout` (or `60s + disconnect_timeout` if `None`) for torrent metadata.
+    pub async fn wait_info(&self, timeout: Option<Duration>) -> bool {
+        if self.meta.read().is_some() {
+            return true;
+        }
+        if self.is_closed() || self.shared.is_none() {
+            return false;
+        }
+        let dur = timeout.unwrap_or_else(|| {
+            let extra = self
+                .shared
+                .as_ref()
+                .map(|s| s.config.torrent_disconnect_timeout.max(0) as u64)
+                .unwrap_or(30);
+            Duration::from_secs(60 + extra)
+        });
+
+        let notified = self.got_info_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.meta.read().is_some() {
+            return true;
+        }
+
+        tokio::select! {
+            _ = &mut notified => self.meta.read().is_some(),
+            _ = self.closed.cancelled() => false,
+            _ = tokio::time::sleep(dur) => false,
+        }
+    }
+
+    /// Mirrors Go `Torrent.GotInfo()`: transitions through `TorrentGettingInfo` -> `TorrentWorking`.
+    pub async fn got_info(self: &Arc<Self>) -> bool {
+        let disconnect_secs = self
+            .shared
+            .as_ref()
+            .map(|s| s.config.torrent_disconnect_timeout.max(1) as u64)
+            .unwrap_or(30);
+
+        {
+            let mut f = self.fields.lock();
+            match f.stat {
+                TorrentStat::TorrentClosed => return false,
+                TorrentStat::TorrentPreload => return true,
+                TorrentStat::TorrentWorking if self.meta.read().is_some() => {
+                    drop(f);
+                    self.add_expired_time(Duration::from_secs(disconnect_secs));
+                    return true;
+                }
+                _ => {
+                    f.stat = TorrentStat::TorrentGettingInfo;
+                }
+            }
+        }
+
+        if self.wait_info(None).await {
+            let is_closed = {
+                let mut f = self.fields.lock();
+                if f.stat == TorrentStat::TorrentGettingInfo {
+                    f.stat = TorrentStat::TorrentWorking;
+                }
+                f.stat == TorrentStat::TorrentClosed
+            };
+            if is_closed {
+                return false;
+            }
+            self.add_expired_time(Duration::from_secs(disconnect_secs));
+            true
+        } else {
+            self.close();
+            false
+        }
+    }
+
+    /// Returns 0ms non-blocking `TorrentStatus` (matching Go `Torrent.Status()`).
+    pub fn status(&self) -> TorrentStatus {
+        self.build_status(None)
+    }
+
+    /// Returns `TorrentStatus`, waiting up to `timeout` for virtual-disc resolution if enabled.
+    pub async fn status_wait(&self, timeout: Duration) -> TorrentStatus {
+        let lookup = self.shared.as_ref().and_then(|shared| {
+            if !shared.config.enable_virtual_discs {
+                return None;
+            }
+            let resolver = shared.disc_resolver.clone()?;
+            let meta = self.meta.read().clone()?;
+            Some((resolver, meta, shared.config.show_raw_disc_files))
+        });
+        let resolved = if let Some((resolver, meta, show_raw)) = lookup {
+            let raw_stats = raw_file_stats(&meta);
+            let hash_hex = self.info_hash.to_hex();
+            tokio::time::timeout(
+                timeout,
+                resolver.resolve_file_stats(&hash_hex, &raw_stats, show_raw),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        self.build_status(resolved)
+    }
+
+    fn build_status(&self, override_file_stats: Option<Vec<TorrentFileStat>>) -> TorrentStatus {
+        let f = self.fields.lock();
+        let meta = self.meta.read().clone();
+        let cache = self.cache.read().clone();
+        let spec = self.spec.read().clone();
+
+        let mut st = TorrentStatus {
+            title: f.title.clone(),
+            category: f.category.clone(),
+            poster: f.poster.clone(),
+            data: f.data.clone(),
+            timestamp: f.timestamp,
+            hash: self.info_hash.to_hex(),
+            stat: f.stat,
+            stat_string: f.stat.to_string(),
+            torrent_size: f.size,
+            preloaded_bytes: f.preloaded_bytes,
+            preload_size: f.preload_size,
+            download_speed: f.download_speed,
+            upload_speed: f.upload_speed,
+            duration_seconds: f.duration_seconds,
+            bit_rate: f.bit_rate.clone(),
+            ..Default::default()
+        };
+        drop(f);
+
+        if self.shared.is_some() {
+            st.total_peers = self.stats.total_peers.load(Ordering::Relaxed);
+            st.pending_peers = self.stats.pending_peers.load(Ordering::Relaxed);
+            st.active_peers = self.stats.active_peers.load(Ordering::Relaxed);
+            st.connected_seeders = self.stats.connected_seeders.load(Ordering::Relaxed);
+            st.half_open_peers = self.stats.half_open_peers.load(Ordering::Relaxed);
+            st.bytes_written = self.stats.bytes_written.load(Ordering::Relaxed);
+            st.bytes_written_data = self.stats.bytes_written_data.load(Ordering::Relaxed);
+            st.bytes_read = self.stats.bytes_read.load(Ordering::Relaxed);
+            st.bytes_read_data = self.stats.bytes_read_data.load(Ordering::Relaxed);
+            st.bytes_read_useful_data = self.stats.bytes_read_useful_data.load(Ordering::Relaxed);
+            st.chunks_written = self.stats.chunks_written.load(Ordering::Relaxed);
+            st.chunks_read = self.stats.chunks_read.load(Ordering::Relaxed);
+            st.chunks_read_useful = self.stats.chunks_read_useful.load(Ordering::Relaxed);
+            st.chunks_read_wasted = self.stats.chunks_read_wasted.load(Ordering::Relaxed);
+            st.pieces_dirtied_good = self.stats.pieces_dirtied_good.load(Ordering::Relaxed);
+            st.pieces_dirtied_bad = self.stats.pieces_dirtied_bad.load(Ordering::Relaxed);
+        }
+
+        if let Some(ref c) = cache {
+            st.loaded_size = c.bytes_completed();
+        }
+
+        if let Some(ref m) = meta {
+            st.name = m.name.clone();
+            st.torrent_size = m.total_length as i64;
+            let raw = raw_file_stats(m);
+            st.file_stats = if let Some(over) = override_file_stats {
+                over
+            } else if let Some(ref shared) = self.shared
+                && shared.config.enable_virtual_discs
+                && let Some(ref resolver) = shared.disc_resolver
+            {
+                resolver
+                    .cached_file_stats(&st.hash, &raw, shared.config.show_raw_disc_files)
+                    .unwrap_or(raw)
+            } else {
+                raw
+            };
+
+            let mut th = TorrsHash::new(&st.hash);
+            th.add_field(Tag::Title, &st.title);
+            th.add_field(Tag::Poster, &st.poster);
+            th.add_field(Tag::Category, &st.category);
+            th.add_field(Tag::Size, st.torrent_size.to_string());
+            if let Some(first_tier) = spec.trackers.first() {
+                for tr in first_tier {
+                    th.add_field(Tag::Tracker, tr);
+                }
+            }
+            if let Ok(token) = torrshash::pack(&th) {
+                st.torrs_hash = token;
+            }
+        } else if let Some(ref info_bytes) = spec.info_bytes
+            && let Ok(m) = TorrentMetaInfo::from_info_bytes(info_bytes.clone(), Some(self.info_hash))
+        {
+            // Match Go `api/m3u.go::statusFromSpec`: expose file_stats from cached info_bytes
+            // for DB-only torrents (needed for `MergeAllM3U=true` without waking torrents).
+            st.name = m.name.clone();
+            if st.torrent_size == 0 {
+                st.torrent_size = m.total_length as i64;
+            }
+            let raw = raw_file_stats(&m);
+            st.file_stats = if let Some(over) = override_file_stats {
+                over
+            } else if let Some(ref shared) = self.shared
+                && shared.config.enable_virtual_discs
+                && let Some(ref resolver) = shared.disc_resolver
+            {
+                resolver
+                    .cached_file_stats(&st.hash, &raw, shared.config.show_raw_disc_files)
+                    .unwrap_or(raw)
+            } else {
+                raw
+            };
+        }
+
+        st
+    }
+
+    pub fn cache_state(&self) -> Option<CacheState> {
+        let cache = self.cache.read().clone()?;
+        let mut cs = cache.get_state();
+        cs.torrent = Some(Box::new(self.status()));
+        Some(cs)
+    }
+
+    /// Opens a streaming `TorrReader` by 1-based `api_id` or file path.
+    pub fn open_file_reader(self: &Arc<Self>, file_id_or_path: &str) -> Result<TorrReader> {
+        if self.is_closed() {
+            bail!("torrent is closed");
+        }
+        let meta = self
+            .meta
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("torrent doesn't have info yet"))?;
+        let file = if let Ok(id) = file_id_or_path.parse::<i32>() {
+            meta.find_file_by_id(id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("file with id {id} not found"))?
+        } else {
+            meta.find_file_by_path(file_id_or_path)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("file {file_id_or_path:?} not found"))?
+        };
+        self.new_reader_for_file(&file)
+    }
+
+    pub fn new_reader_by_id(self: &Arc<Self>, file_id: i32) -> Result<TorrReader> {
+        let meta = self
+            .meta
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("torrent doesn't have info yet"))?;
+        let file = meta
+            .find_file_by_id(file_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("file with id {file_id} not found"))?;
+        self.new_reader_for_file(&file)
+    }
+
+    pub fn new_reader_for_file(self: &Arc<Self>, file: &TorrentFileInfo) -> Result<TorrReader> {
+        if self.is_closed() {
+            bail!("torrent is closed");
+        }
+        let cache = self
+            .cache
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("torrent cache unavailable"))?;
+        let responsive = self
+            .shared
+            .as_ref()
+            .map(|s| s.config.responsive_mode)
+            .unwrap_or(true);
+        let timeout_secs = self
+            .shared
+            .as_ref()
+            .map(|s| s.config.torrent_disconnect_timeout.max(1) as u64)
+            .unwrap_or(30);
+        let weak = Arc::downgrade(self);
+        let on_close = Arc::new(move || {
+            if let Some(t) = weak.upgrade() {
+                t.add_expired_time(Duration::from_secs(timeout_secs));
+            }
+        });
+
+        let reader = cache
+            .new_reader(file.offset, file.length, responsive, Some(on_close))
+            .ok_or_else(|| anyhow::anyhow!("cannot create torrent reader"))?;
+        reader.set_readahead(16 << 20);
+        Ok(reader)
+    }
+
+    /// Reads an entire small file (e.g. subtitles) with verified pieces (non-responsive),
+    /// respecting `max_size` and `cancel` (1:1 port of Go `server/torr/readfile.go`).
+    pub async fn read_file(
+        self: &Arc<Self>,
+        file_id: i32,
+        max_size: u64,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>> {
+        if !self.got_info().await {
+            bail!("torrent doesn't have info yet");
+        }
+        let meta = self
+            .meta
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("torrent doesn't have info yet"))?;
+        let file = meta
+            .find_file_by_id(file_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("file with id {file_id} not found"))?;
+        if file.length > max_size {
+            bail!(
+                "file too large: {} bytes (max {} bytes)",
+                file.length,
+                max_size
+            );
+        }
+
+        let mut reader = self.new_reader_for_file(&file)?;
+        // ReadFile MUST wait for verified complete pieces (not responsive).
+        reader.set_responsive(false);
+        reader.set_cancellation(cancel);
+
+        let mut buf = vec![0u8; file.length as usize];
+        reader
+            .read_exact(&mut buf)
+            .await
+            .context("failed to read full torrent file")?;
+        Ok(buf)
+    }
+
+    /// Preloads the head and tail (8/16 MiB) of `file_id` (port of Go `server/torr/preload.go`).
+    pub async fn preload(self: &Arc<Self>, file_id: i32, mut size: i64) {
+        if size <= 0 {
+            return;
+        }
+        self.fields.lock().preload_size = size;
+
+        if self.stat() == TorrentStat::TorrentGettingInfo {
+            if !self.wait_info(None).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        {
+            let mut f = self.fields.lock();
+            if f.stat != TorrentStat::TorrentWorking || self.meta.read().is_none() {
+                return;
+            }
+            f.stat = TorrentStat::TorrentPreload;
+        }
+
+        struct RestoreStat(Arc<Torrent>);
+        impl Drop for RestoreStat {
+            fn drop(&mut self) {
+                let mut f = self.0.fields.lock();
+                if f.stat == TorrentStat::TorrentPreload {
+                    f.stat = TorrentStat::TorrentWorking;
+                }
+                f.bit_rate.clear();
+                f.duration_seconds = 0.0;
+            }
+        }
+        let _restore = RestoreStat(Arc::clone(self));
+
+        let Some(meta) = self.meta.read().clone() else {
+            return;
+        };
+        let file = meta
+            .find_file_by_id(file_id)
+            .or_else(|| meta.sorted_files.first())
+            .cloned();
+        let Some(file) = file else {
+            return;
+        };
+        if (size as u64) > file.length {
+            size = file.length as i64;
+        }
+
+        let start_end = meta.piece_length.max(8 << 20);
+        let reader_start_end = if (size as u64) > start_end {
+            (size as u64) - start_end
+        } else {
+            size as u64
+        }
+        .min(file.length);
+        let reader_end_start = file.length.saturating_sub(start_end);
+        let reader_end_end = file.length;
+
+        let tail_handle = if reader_end_start > reader_start_end {
+            let this = Arc::clone(self);
+            let f_clone = file.clone();
+            Some(tokio::spawn(async move {
+                if this.stat() != TorrentStat::TorrentPreload {
+                    return;
+                }
+                let Ok(mut r_end) = this.new_reader_for_file(&f_clone) else {
+                    return;
+                };
+                r_end.set_responsive(true);
+                r_end.set_readahead(0);
+                if r_end.seek(SeekFrom::Start(reader_end_start)).await.is_err() {
+                    return;
+                }
+                let mut off = reader_end_start;
+                let mut tmp = vec![0u8; 32_768];
+                while off < reader_end_end && this.stat() == TorrentStat::TorrentPreload {
+                    match r_end.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => off += n as u64,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        if let Ok(mut r_start) = self.new_reader_for_file(&file) {
+            r_start.set_responsive(true);
+            let mut readahead = (meta.piece_length * 4) as i64;
+            if reader_start_end < (readahead as u64) {
+                readahead = 0;
+            }
+            r_start.set_readahead(readahead);
+
+            let mut off = 0u64;
+            let mut tmp = vec![0u8; 32_768];
+            while off < reader_start_end && self.stat() == TorrentStat::TorrentPreload {
+                match r_start.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        off += n as u64;
+                        if readahead > 0
+                            && reader_start_end.saturating_sub(off) < (readahead as u64)
+                        {
+                            readahead = 0;
+                            r_start.set_readahead(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(h) = tail_handle {
+            let _ = h.await;
+        }
+    }
+
+    /// Closes this torrent, stops all background tasks/peers, and releases its cache.
+    pub fn close(&self) -> bool {
+        {
+            let mut f = self.fields.lock();
+            if f.stat == TorrentStat::TorrentClosed {
+                return true;
+            }
+            if let Some(ref shared) = self.shared
+                && shared.config.read_only
+                && let Some(ref cache) = *self.cache.read()
+                && cache.get_use_readers() > 0
+            {
+                return false;
+            }
+            f.stat = TorrentStat::TorrentClosed;
+        }
+
+        self.closed.cancel();
+        self.got_info_notify.notify_waiters();
+
+        if let Some(ref shared) = self.shared {
+            (shared.on_remove)(self.info_hash);
+            shared.storage.close_hash(self.info_hash);
+        } else if let Some(cache) = self.cache.write().take() {
+            cache.close();
+        }
+        *self.scheduler.write() = None;
+        true
+    }
+
+    fn make_peer_context(self: &Arc<Self>, shared: &Arc<EngineShared>) -> PeerContext {
+        let peer_id_num = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+        let weak_sched = Arc::downgrade(self);
+        let weak_info = Arc::downgrade(self);
+        let weak_meta = Arc::downgrade(self);
+        PeerContext {
+            peer_id_num,
+            info_hash: self.info_hash,
+            our_peer_id: shared.peer_id,
+            listen_port: shared.listen_port,
+            disable_upload: shared.config.disable_upload,
+            disable_pex: shared.config.disable_pex,
+            dl_limiter: shared.dl_limiter.clone(),
+            ul_limiter: shared.ul_limiter.clone(),
+            stats: Arc::clone(&self.stats),
+            metadata_assembler: Arc::clone(&self.metadata_assembler),
+            get_scheduler: Arc::new(move || {
+                weak_sched
+                    .upgrade()
+                    .and_then(|t| t.scheduler.read().clone())
+            }),
+            get_info_bytes: Arc::new(move || {
+                weak_info
+                    .upgrade()
+                    .and_then(|t| t.spec.read().info_bytes.clone())
+            }),
+            on_metadata_resolved: Arc::new(move |bytes| {
+                if let Some(t) = weak_meta.upgrade() {
+                    t.apply_metadata(bytes);
+                }
+            }),
+            on_pex_peers: self.peer_tx.clone(),
+            got_info_notify: Arc::clone(&self.got_info_notify),
+            have_tx: self.have_tx.clone(),
+            cancel: self.closed.clone(),
+        }
+    }
+
+    fn spawn_peer_dialer(self: &Arc<Self>, mut peer_rx: mpsc::UnboundedReceiver<SocketAddr>) {
+        let Some(ref shared) = self.shared else {
+            return;
+        };
+        let this = Arc::clone(self);
+        let shared = Arc::clone(shared);
+        let cancel = self.closed.clone();
+
+        tokio::spawn(async move {
+            let failed_until: Arc<Mutex<HashMap<SocketAddr, Instant>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let mut seen_recent: HashSet<SocketAddr> = HashSet::new();
+            let mut clear_timer = tokio::time::interval(Duration::from_secs(60));
+            clear_timer.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = clear_timer.tick() => {
+                        let now = Instant::now();
+                        seen_recent.clear();
+                        failed_until.lock().retain(|_, exp| *exp > now);
+                    }
+                    maybe_addr = peer_rx.recv() => {
+                        let Some(addr) = maybe_addr else { return };
+                        if addr.port() == 0 {
+                            continue;
+                        }
+                        if !shared.config.enable_ipv6 && addr.is_ipv6() {
+                            continue;
+                        }
+                        if shared.blocklist.is_blocked(addr.ip()) {
+                            continue;
+                        }
+                        if let Some(exp) = failed_until.lock().get(&addr)
+                            && *exp > Instant::now()
+                        {
+                            continue;
+                        }
+                        if this.active_conns.lock().contains(&addr) || !seen_recent.insert(addr) {
+                            continue;
+                        }
+                        this.stats.total_peers.fetch_add(1, Ordering::Relaxed);
+
+                        if this.stats.active_peers.load(Ordering::Relaxed) as usize
+                            >= shared.config.connections_limit
+                        {
+                            this.stats.pending_peers.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        // Acquire per-torrent (50) and global (500) half-open connection permits.
+                        let Ok(tor_permit) = Arc::clone(&this.half_open_sem).try_acquire_owned() else {
+                            continue;
+                        };
+                        let Ok(global_permit) = Arc::clone(&shared.total_half_open).try_acquire_owned() else {
+                            continue;
+                        };
+
+                        let t2 = Arc::clone(&this);
+                        let s2 = Arc::clone(&shared);
+                        let fu = Arc::clone(&failed_until);
+                        t2.active_conns.lock().insert(addr);
+                        t2.stats.half_open_peers.fetch_add(1, Ordering::Relaxed);
+
+                        tokio::spawn(async move {
+                            let force_enc = s2.config.force_encrypt;
+                            let stream_res = connect_peer_transport(addr, &s2).await;
+                            let stream_res = match stream_res {
+                                Ok(raw) if force_enc => {
+                                    match crate::engine::mse::handshake_initiator(
+                                        raw,
+                                        t2.info_hash,
+                                        crate::engine::mse::CRYPTO_RC4,
+                                    )
+                                    .await
+                                    {
+                                        Ok(mse) => Ok(PeerStream::Mse(Box::new(mse))),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                other => other,
+                            };
+                            t2.stats.half_open_peers.fetch_sub(1, Ordering::Relaxed);
+                            drop(tor_permit);
+                            drop(global_permit);
+
+                            match stream_res {
+                                Ok(stream) => {
+                                    let bytes_before = t2.stats.bytes_read.load(Ordering::Relaxed);
+                                    let ctx = t2.make_peer_context(&s2);
+                                    if let Err(e) = run_peer_session(stream, addr, None, ctx).await {
+                                        let msg = e.to_string();
+                                        let bytes_after = t2.stats.bytes_read.load(Ordering::Relaxed);
+                                        let eof_before_data = bytes_after == bytes_before
+                                            && (msg.contains("early eof")
+                                                || msg.contains("reset")
+                                                || msg.contains("broken pipe"));
+                                        if !force_enc && eof_before_data {
+                                            // Retry once with BEP 8 MSE/PE for seeders requiring encryption.
+                                            let mut mse_ok = false;
+                                            if let Ok(raw2) = connect_peer_transport(addr, &s2).await
+                                                && let Ok(mse) = crate::engine::mse::handshake_initiator(
+                                                    raw2,
+                                                    t2.info_hash,
+                                                    crate::engine::mse::CRYPTO_PLAINTEXT
+                                                        | crate::engine::mse::CRYPTO_RC4,
+                                                )
+                                                .await
+                                            {
+                                                mse_ok = true;
+                                                let ctx2 = t2.make_peer_context(&s2);
+                                                if let Err(e2) = run_peer_session(
+                                                    PeerStream::Mse(Box::new(mse)),
+                                                    addr,
+                                                    None,
+                                                    ctx2,
+                                                )
+                                                .await
+                                                {
+                                                    tracing::debug!(
+                                                        "peer {addr} MSE session ended: {e2}"
+                                                    );
+                                                }
+                                            }
+                                            if !mse_ok {
+                                                fu.lock().insert(addr, Instant::now() + Duration::from_secs(90));
+                                            }
+                                        } else {
+                                            tracing::debug!("peer {addr} session ended: {msg}");
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::trace!("dial {addr} failed: {e}");
+                                    fu.lock().insert(addr, Instant::now() + Duration::from_secs(90));
+                                }
+                            }
+                            t2.active_conns.lock().remove(&addr);
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_trackers(self: &Arc<Self>) {
+        let Some(ref shared) = self.shared else {
+            return;
+        };
+        let tracker_urls: Vec<String> = {
+            let spec = self.spec.read();
+            let mut urls = Vec::new();
+            let mut seen = HashSet::new();
+            for tier in &spec.trackers {
+                for u in tier {
+                    if seen.insert(u.clone()) {
+                        urls.push(u.clone());
+                    }
+                }
+            }
+            urls
+        };
+
+        for url in tracker_urls {
+            let this = Arc::clone(self);
+            let shared = Arc::clone(shared);
+            let cancel = self.closed.clone();
+
+            tokio::spawn(async move {
+                let mut event = AnnounceEvent::Started;
+                loop {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let left = this.length().max(0) as u64;
+                    let downloaded = this
+                        .stats
+                        .bytes_read_useful_data
+                        .load(Ordering::Relaxed)
+                        .max(0) as u64;
+                    let uploaded = this
+                        .stats
+                        .bytes_written_data
+                        .load(Ordering::Relaxed)
+                        .max(0) as u64;
+                    let params = AnnounceParams {
+                        info_hash: this.info_hash,
+                        peer_id: shared.peer_id,
+                        port: shared.listen_port,
+                        uploaded,
+                        downloaded,
+                        left,
+                        event,
+                        numwant: 80,
+                    };
+                    event = AnnounceEvent::None;
+
+                    let sleep_secs = match shared.tracker_client.announce(&url, &params).await {
+                        Ok(resp) => {
+                            tracing::debug!(
+                                "tracker {url} OK: peers={} complete={} incomplete={}",
+                                resp.peers.len(),
+                                resp.complete,
+                                resp.incomplete
+                            );
+                            if !resp.peers.is_empty() {
+                                this.add_peers(resp.peers);
+                            }
+                            resp.interval.clamp(15, 600) as u64
+                        }
+                        Err(e) => {
+                            tracing::debug!("tracker {url} announce failed: {e}");
+                            60
+                        }
+                    };
+
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                    }
+                }
+            });
+        }
+    }
+
+    fn spawn_dht(self: &Arc<Self>) {
+        let Some(ref shared) = self.shared else {
+            return;
+        };
+        let Some(ref dht) = shared.dht else {
+            return;
+        };
+        if self.meta.read().as_ref().is_some_and(|m| m.private) {
+            return;
+        }
+        let dht = Arc::clone(dht);
+        let this = Arc::clone(self);
+        let cancel = self.closed.clone();
+        let port = if shared.listen_port > 0 {
+            Some(shared.listen_port)
+        } else {
+            None
+        };
+
+        tokio::spawn(async move {
+            let mut stream = dht.get_peers(this.info_hash.to_id20(), port);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    maybe_peer = stream.next() => {
+                        match maybe_peer {
+                            Some(addr) => this.add_peers([addr]),
+                            None => return,
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_lpd(self: &Arc<Self>) {
+        let Some(ref shared) = self.shared else {
+            return;
+        };
+        let Some(ref lpd) = shared.lpd else {
+            return;
+        };
+        let lpd = Arc::clone(lpd);
+        let hash = self.info_hash;
+        let cancel = self.closed.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        lpd.announce(hash).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_watchdog(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        let cancel = self.closed.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = interval.tick() => {
+                        this.progress_tick();
+                    }
+                }
+            }
+        });
+    }
+
+    fn progress_tick(&self) {
+        let cache = self.cache.read().clone();
+        if let Some(ref c) = cache {
+            let expired = {
+                let f = self.fields.lock();
+                c.readers_count() == 0
+                    && f.expired_at <= Instant::now()
+                    && matches!(
+                        f.stat,
+                        TorrentStat::TorrentWorking | TorrentStat::TorrentClosed
+                    )
+            };
+            if expired {
+                tracing::info!("Torrent close by timeout {}", self.info_hash);
+                self.close();
+                return;
+            }
+        }
+
+        {
+            let mut f = self.fields.lock();
+            if self.meta.read().is_some() {
+                let now = Instant::now();
+                let dt = now.duration_since(f.last_speed_time).as_secs_f64().max(0.001);
+                let br = self.stats.bytes_read.load(Ordering::Relaxed);
+                let bw = self.stats.bytes_written.load(Ordering::Relaxed);
+                f.download_speed = (br - f.last_bytes_read).max(0) as f64 / dt;
+                f.upload_speed = (bw - f.last_bytes_written).max(0) as f64 / dt;
+                f.last_bytes_read = br;
+                f.last_bytes_written = bw;
+                f.last_speed_time = now;
+                if let Some(ref c) = cache {
+                    f.preloaded_bytes = c.get_state().filled;
+                }
+            } else {
+                f.download_speed = 0.0;
+                f.upload_speed = 0.0;
+            }
+        }
+
+        if let Some(ref c) = cache {
+            c.adjust_ra(16 << 20);
+        }
+    }
+}
+
+async fn connect_peer_transport(addr: SocketAddr, shared: &EngineShared) -> Result<PeerStream> {
+    let dial_timeout = Duration::from_secs(6);
+    // If peer proxy is configured, always route peer traffic over proxied TCP.
+    let use_proxy = shared
+        .config
+        .proxy
+        .as_ref()
+        .is_some_and(|p| p.proxies_peers());
+
+    if !shared.config.disable_tcp || use_proxy {
+        match dial_peer_tcp(addr, shared.config.proxy.as_ref(), dial_timeout).await {
+            Ok(tcp) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(PeerStream::Tcp(tcp));
+            }
+            Err(tcp_err) => {
+                if use_proxy || shared.config.disable_utp {
+                    return Err(tcp_err);
+                }
+            }
+        }
+    }
+
+    if !shared.config.disable_utp
+        && let Some(ref utp) = shared.utp
+    {
+        let stream = tokio::time::timeout(dial_timeout, utp.connect(addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("uTP connect to {addr} timed out"))?
+            .map_err(|e| anyhow::anyhow!("uTP connect to {addr} failed: {e}"))?;
+        return Ok(PeerStream::Utp(stream));
+    }
+
+    bail!("all peer transports disabled or failed for {addr}")
+}
+
+fn raw_file_stats(meta: &TorrentMetaInfo) -> Vec<TorrentFileStat> {
+    meta.sorted_files
+        .iter()
+        .map(|f| TorrentFileStat {
+            id: f.api_id,
+            path: f.path.clone(),
+            length: f.length as i64,
+        })
+        .collect()
+}
+
+/// Global counter for active streams (matching Go `GetActiveStreams`).
+static ACTIVE_STREAMS: AtomicI64 = AtomicI64::new(0);
+
+pub fn active_streams() -> i64 {
+    ACTIVE_STREAMS.load(Ordering::Relaxed)
+}
+
+pub struct StreamGuard;
+
+impl StreamGuard {
+    pub fn enter() -> Self {
+        ACTIVE_STREAMS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.fetch_sub(1, Ordering::Relaxed);
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "tors-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "torrserver"
+path = "src/main.rs"
+
+[dependencies]
+tors-settings.workspace = true
+tors-bt.workspace = true
+tors-disc.workspace = true
+tors-media.workspace = true
+tors-discovery.workspace = true
+tors-integrations.workspace = true
+tors-web.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true

@@ -1,0 +1,12 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+*.redb
+*.bak
+*.log
+nanopi_config.db
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

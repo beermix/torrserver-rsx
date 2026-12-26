@@ -1,0 +1,198 @@
+//! Storage migration helpers matching Go `settings/migrate.go`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::torrserver_db::TorrServerDb;
+use crate::viewed::{read_viewed_indexes, serialize_viewed_indexes};
+
+/// Migrates a single `(xpath, name)` entry from `source` to `target` with JSON verification.
+/// Returns `Ok(true)` if data was migrated, `Ok(false)` if absent or already identical.
+pub fn migrate_single(
+    source: &dyn TorrServerDb,
+    target: &dyn TorrServerDb,
+    xpath: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let Some(source_data) = source.get(xpath, name) else {
+        return Ok(false);
+    };
+
+    if let Some(target_data) = target.get(xpath, name)
+        && is_json_equal(&source_data, &target_data).unwrap_or(false)
+    {
+        return Ok(false);
+    }
+
+    target.set(xpath, name, &source_data);
+    verify_migration(target, xpath, name, &source_data)?;
+    Ok(true)
+}
+
+/// Migrates all entries in `xpath` from `source` to `target` (never overwriting existing entries).
+/// Returns `(migrated, skipped, first_error)`.
+pub fn migrate_all(
+    source: &dyn TorrServerDb,
+    target: &dyn TorrServerDb,
+    xpath: &str,
+) -> (usize, usize, Option<String>) {
+    let names = source.list(xpath);
+    if names.is_empty() {
+        return (0, 0, None);
+    }
+
+    let mut migrated = 0usize;
+    let mut skipped = 0usize;
+    let mut first_error = None;
+
+    for name in names {
+        let Some(source_data) = source.get(xpath, &name) else {
+            skipped += 1;
+            continue;
+        };
+        if target.get(xpath, &name).is_some() {
+            skipped += 1;
+            continue;
+        }
+        target.set(xpath, &name, &source_data);
+        match verify_migration(target, xpath, &name, &source_data) {
+            Ok(()) => migrated += 1,
+            Err(e) => {
+                tracing::warn!("Migration failed for {xpath}/{name}: {e}");
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+
+    (migrated, skipped, first_error)
+}
+
+/// Runs an explicit forced migration matching Go `SmartMigrate`.
+pub fn smart_migrate(
+    primary_db: &dyn TorrServerDb,
+    json_db: &dyn TorrServerDb,
+    direction: &str,
+) -> Result<(), String> {
+    match direction {
+        "viewed_to_json" => {
+            let (m, s, err) = migrate_all(primary_db, json_db, "Viewed");
+            tracing::info!("Viewed->JSON: {m} migrated, {s} skipped");
+            err.map_or(Ok(()), Err)
+        }
+        "viewed_to_bbolt" | "viewed_to_redb" => {
+            let (m, s, err) = migrate_all(json_db, primary_db, "Viewed");
+            tracing::info!("Viewed->DB: {m} migrated, {s} skipped");
+            err.map_or(Ok(()), Err)
+        }
+        "settings_to_json" => {
+            if migrate_single(primary_db, json_db, "Settings", "BitTorr")? {
+                tracing::info!("Settings migrated from DB to JSON");
+            }
+            Ok(())
+        }
+        "settings_to_bbolt" | "settings_to_redb" => {
+            if migrate_single(json_db, primary_db, "Settings", "BitTorr")? {
+                tracing::info!("Settings migrated from JSON to DB");
+            }
+            Ok(())
+        }
+        "sync_both" => {
+            migrate_missing(primary_db, json_db, "Settings", "BitTorr");
+            sync_viewed_simple(primary_db, json_db);
+            Ok(())
+        }
+        other => Err(format!("unknown migration direction: {other}")),
+    }
+}
+
+fn migrate_missing(db1: &dyn TorrServerDb, db2: &dyn TorrServerDb, xpath: &str, name: &str) {
+    if db2.get(xpath, name).is_none()
+        && let Some(data) = db1.get(xpath, name)
+    {
+        db2.set(xpath, name, &data);
+    }
+    if db1.get(xpath, name).is_none()
+        && let Some(data) = db2.get(xpath, name)
+    {
+        db1.set(xpath, name, &data);
+    }
+}
+
+fn sync_viewed_simple(db1: &dyn TorrServerDb, db2: &dyn TorrServerDb) {
+    let mut all_hashes = BTreeSet::new();
+    for h in db1.list("Viewed") {
+        all_hashes.insert(h);
+    }
+    for h in db2.list("Viewed") {
+        all_hashes.insert(h);
+    }
+    for hash in all_hashes {
+        let d1 = db1.get("Viewed", &hash);
+        let d2 = db2.get("Viewed", &hash);
+        if let Some(merged) = merge_viewed_data_simple(d1.as_deref(), d2.as_deref()) {
+            db1.set("Viewed", &hash, &merged);
+            db2.set("Viewed", &hash, &merged);
+        }
+    }
+}
+
+/// Merges two viewed JSON index payloads, keeping the larger timecode when both specify one.
+pub fn merge_viewed_data_simple(data1: Option<&[u8]>, data2: Option<&[u8]>) -> Option<Vec<u8>> {
+    match (data1, data2) {
+        (None, None) => None,
+        (Some(a), None) => Some(a.to_vec()),
+        (None, Some(b)) => Some(b.to_vec()),
+        (Some(a), Some(b)) => {
+            let m1 = read_viewed_indexes(Some(a));
+            let m2 = read_viewed_indexes(Some(b));
+            let mut merged: BTreeMap<i32, f64> = m1;
+            for (k, v) in m2 {
+                merged
+                    .entry(k)
+                    .and_modify(|cur| {
+                        if v > *cur {
+                            *cur = v;
+                        }
+                    })
+                    .or_insert(v);
+            }
+            serialize_viewed_indexes(&merged).ok()
+        }
+    }
+}
+
+/// Structural JSON equality with a fast byte-equality path.
+pub fn is_json_equal(a: &[u8], b: &[u8]) -> Result<bool, serde_json::Error> {
+    if a == b {
+        return Ok(true);
+    }
+    if a.is_empty() || b.is_empty() {
+        return Ok(false);
+    }
+    let va: Value = serde_json::from_slice(a)?;
+    let vb: Value = serde_json::from_slice(b)?;
+    Ok(va == vb)
+}
+
+fn verify_migration(
+    target: &dyn TorrServerDb,
+    xpath: &str,
+    name: &str,
+    original: &[u8],
+) -> Result<(), String> {
+    let Some(migrated) = target.get(xpath, name) else {
+        return Err(format!(
+            "migration failed: no data after migration for {xpath}/{name}"
+        ));
+    };
+    match is_json_equal(original, &migrated) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("data mismatch after migration for {xpath}/{name}")),
+        Err(e) => Err(format!(
+            "verification failed for {xpath}/{name}: {e}"
+        )),
+    }
+}

@@ -1,0 +1,784 @@
+//! Pure-Rust BitTorrent peer wire protocol handler:
+//! BEP 3 (Core), BEP 6 (Fast), BEP 10 (Extended Handshake), BEP 9 (`ut_metadata`),
+//! BEP 11 (`ut_pex`), pipelined block requests, upload seeding, and rate limiting.
+
+use std::collections::HashSet;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use bytes::{Bytes, BytesMut};
+use librqbit_buffers::ByteBuf;
+use librqbit_core::hash_id::Id20;
+use librqbit_peer_protocol::extended::ut_metadata::{UtMetadata, UtMetadataData};
+use librqbit_peer_protocol::extended::{ExtendedMessage, PeerExtendedMessageIds};
+use librqbit_peer_protocol::{Handshake, MAX_MSG_LEN, Message, Piece as WirePiece, Request};
+use librqbit_utp::UtpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{Notify, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::cache::BLOCK_SIZE;
+use crate::engine::mse::MseStream;
+use crate::engine::scheduler::{BlockRequest, MetadataAssembler, PieceScheduler, TorrentStats};
+use crate::link::{InfoHash, TorrentMetaInfo};
+use crate::utils::TokenBucket;
+
+const MAX_INFLIGHT_REQUESTS: usize = 24;
+const MAX_FRAME_LEN: usize = 2 * 1024 * 1024;
+const CLIENT_VERSION: &str = "qBittorrent/4.3.9";
+
+/// Unified peer transport over TCP, uTP, or BEP 8 MSE/PE encrypted stream.
+pub enum PeerStream {
+    Tcp(TcpStream),
+    Utp(UtpStream),
+    Mse(Box<MseStream<PeerStream>>),
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Utp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Mse(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Utp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Mse(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Utp(s) => Pin::new(s).poll_flush(cx),
+            Self::Mse(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Utp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Mse(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Cancel-safe BitTorrent wire frame reader backed by `BytesMut` + `read_buf`.
+///
+/// Safe to use inside `tokio::select!` alongside timers and wakeups: if a poll is
+/// cancelled mid-frame, all previously read bytes remain buffered in `self.buf`.
+pub struct FrameReader {
+    buf: BytesMut,
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(BLOCK_SIZE + 64),
+        }
+    }
+
+    /// Reads the next complete frame (4-byte length prefix + payload).
+    /// Returns `(payload_len, frame_bytes)` where `payload_len == 0` for KeepAlive.
+    pub async fn next_frame<S: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+    ) -> Result<(usize, Bytes)> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
+                if len > MAX_FRAME_LEN {
+                    bail!("peer sent oversized frame: {len} bytes");
+                }
+                let total = 4 + len;
+                if self.buf.len() >= total {
+                    return Ok((len, self.buf.split_to(total).freeze()));
+                }
+                if self.buf.capacity() < total {
+                    self.buf.reserve(total - self.buf.len());
+                }
+            } else if self.buf.capacity() < 4096 {
+                self.buf.reserve(4096);
+            }
+
+            let n = stream.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                bail!("early eof");
+            }
+        }
+    }
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Shared torrent context handed to each peer connection task.
+pub struct PeerContext {
+    pub peer_id_num: u64,
+    pub info_hash: InfoHash,
+    pub our_peer_id: [u8; 20],
+    pub listen_port: u16,
+    pub disable_upload: bool,
+    pub disable_pex: bool,
+    pub dl_limiter: Option<Arc<TokenBucket>>,
+    pub ul_limiter: Option<Arc<TokenBucket>>,
+    pub stats: Arc<TorrentStats>,
+    pub metadata_assembler: Arc<MetadataAssembler>,
+    pub get_scheduler: Arc<dyn Fn() -> Option<Arc<PieceScheduler>> + Send + Sync>,
+    pub get_info_bytes: Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
+    pub on_metadata_resolved: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub on_pex_peers: mpsc::UnboundedSender<SocketAddr>,
+    pub got_info_notify: Arc<Notify>,
+    pub have_tx: broadcast::Sender<u32>,
+    pub cancel: CancellationToken,
+}
+
+/// Performs BitTorrent handshake and runs the peer wire session until disconnect or cancel.
+pub async fn run_peer_session(
+    mut stream: PeerStream,
+    remote_addr: SocketAddr,
+    pre_read_handshake: Option<Handshake>,
+    ctx: PeerContext,
+) -> Result<()> {
+    let mut hs_buf = [0u8; 68];
+    let mut our_hs = Handshake::new(ctx.info_hash.to_id20(), Id20::new(ctx.our_peer_id));
+    // Advertise BEP 6 Fast extension (0x04) + BEP 5 DHT (0x01) + BEP 10 Extended (1 << 20).
+    our_hs.reserved |= 0x05;
+    let _ = our_hs.serialize_unchecked_len(&mut hs_buf);
+
+    let peer_hs = if let Some(h) = pre_read_handshake {
+        // Incoming peer already sent its handshake; reply with ours.
+        stream.write_all(&hs_buf).await?;
+        stream.flush().await?;
+        h
+    } else {
+        // Outgoing connection: send our handshake first, then read peer's 68-byte handshake.
+        stream.write_all(&hs_buf).await?;
+        stream.flush().await?;
+        let mut peer_buf = [0u8; 68];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut peer_buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("handshake timeout with {remote_addr}"))??;
+        let (h, _) = Handshake::deserialize(&peer_buf)
+            .map_err(|e| anyhow::anyhow!("invalid handshake from {remote_addr}: {e}"))?;
+        h
+    };
+
+    if peer_hs.info_hash.0 != ctx.info_hash.0 {
+        bail!("peer {remote_addr} sent mismatched info_hash");
+    }
+    if peer_hs.peer_id.0 == ctx.our_peer_id {
+        bail!("self-connection to {remote_addr}");
+    }
+
+    ctx.stats.active_peers.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(
+        "peer {remote_addr} handshake OK ext={} fast={} ih={}",
+        peer_hs.supports_extended(),
+        peer_hs.reserved & 0x04 != 0,
+        ctx.info_hash
+    );
+    struct ActiveGuard {
+        stats: Arc<TorrentStats>,
+        was_seeder: bool,
+        sched: Option<Arc<PieceScheduler>>,
+        peer_id_num: u64,
+    }
+    impl HasSeederFlag for ActiveGuard {
+        fn is_seeder(&self) -> bool {
+            self.was_seeder
+        }
+        fn mark_seeder(&mut self) {
+            if !self.was_seeder {
+                self.was_seeder = true;
+                self.stats.connected_seeders.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.stats.active_peers.fetch_sub(1, Ordering::Relaxed);
+            if self.was_seeder {
+                self.stats.connected_seeders.fetch_sub(1, Ordering::Relaxed);
+            }
+            if let Some(ref s) = self.sched {
+                s.release_peer_inflight(self.peer_id_num);
+            }
+        }
+    }
+
+    let mut active_guard = ActiveGuard {
+        stats: Arc::clone(&ctx.stats),
+        was_seeder: false,
+        sched: (ctx.get_scheduler)(),
+        peer_id_num: ctx.peer_id_num,
+    };
+
+    let mut out_buf = vec![0u8; MAX_MSG_LEN + 64];
+    let mut peer_ext_ids = PeerExtendedMessageIds::default();
+
+    // Send BEP 10 extended handshake if peer supports it.
+    // Built directly to avoid `librqbit-bencode` rejecting `ut_pex: None` when `DisablePEX=true`.
+    if peer_hs.supports_extended() {
+        let info_len = (ctx.get_info_bytes)().map(|b| b.len());
+        let frame = build_extended_handshake_frame(ctx.listen_port, info_len, ctx.disable_pex);
+        stream.write_all(&frame).await?;
+    }
+
+    // Send our bitfield if we already have metadata and any completed pieces.
+    if let Some(ref sched) = active_guard.sched {
+        let bf = sched.our_bitfield();
+        if bf.iter().any(|&b| b != 0) {
+            let msg = Message::Bitfield(ByteBuf(&bf));
+            let sz = msg.serialize(&mut out_buf, &|| peer_ext_ids)?;
+            stream.write_all(&out_buf[..sz]).await?;
+        }
+    }
+    if !ctx.disable_upload {
+        let sz = Message::Unchoke.serialize(&mut out_buf, &|| peer_ext_ids)?;
+        stream.write_all(&out_buf[..sz]).await?;
+    }
+    stream.flush().await?;
+
+    let mut peer_choking = true;
+    let mut am_interested = false;
+    let mut peer_has: Vec<bool> = active_guard
+        .sched
+        .as_ref()
+        .map(|s| vec![false; s.meta().piece_count()])
+        .unwrap_or_default();
+    let mut peer_raw_bitfield: Option<Vec<u8>> = None;
+    let mut peer_have_all = false;
+    let mut pending_haves: Vec<u32> = Vec::new();
+    let mut peer_inflight: HashSet<BlockRequest> = HashSet::new();
+    let mut peer_reqq: usize = MAX_INFLIGHT_REQUESTS;
+    let mut metadata_requested = false;
+
+    let mut have_rx = ctx.have_tx.subscribe();
+    let mut keepalive_interval = tokio::time::interval(Duration::from_secs(90));
+    keepalive_interval.tick().await;
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(250));
+    tick_interval.tick().await;
+
+    let mut frame_reader = FrameReader::new();
+
+    loop {
+        // Attach scheduler if metadata was resolved since last iteration.
+        if active_guard.sched.is_none()
+            && let Some(sched) = (ctx.get_scheduler)()
+        {
+            let count = sched.meta().piece_count();
+            peer_has = vec![peer_have_all; count];
+            if let Some(raw_bf) = peer_raw_bitfield.take() {
+                apply_bitfield(&raw_bf, &mut peer_has);
+            }
+            for idx in pending_haves.drain(..) {
+                if let Some(slot) = peer_has.get_mut(idx as usize) {
+                    *slot = true;
+                }
+            }
+            update_seeder_flag(&peer_has, &mut active_guard);
+            active_guard.sched = Some(sched);
+        }
+
+        // Request BEP 9 metadata pieces if we still lack metadata and peer supports ut_metadata.
+        if active_guard.sched.is_none()
+            && peer_ext_ids.ut_metadata.is_some()
+            && !metadata_requested
+        {
+            let mut sent_any = false;
+            for _ in 0..4 {
+                if let Some(piece) = ctx.metadata_assembler.next_piece_to_request() {
+                    let msg = Message::Extended(ExtendedMessage::UtMetadata(
+                        UtMetadata::Request(piece),
+                    ));
+                    if let Ok(sz) = msg.serialize(&mut out_buf, &|| peer_ext_ids) {
+                        stream.write_all(&out_buf[..sz]).await?;
+                        sent_any = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if sent_any {
+                stream.flush().await?;
+                metadata_requested = true;
+            }
+        }
+
+        // Update interest & pipeline block requests.
+        if let Some(ref sched) = active_guard.sched {
+            let want = sched.is_interested_in(&peer_has);
+            if want && !am_interested {
+                let sz = Message::Interested.serialize(&mut out_buf, &|| peer_ext_ids)?;
+                stream.write_all(&out_buf[..sz]).await?;
+                stream.flush().await?;
+                am_interested = true;
+            } else if !want && am_interested {
+                let sz = Message::NotInterested.serialize(&mut out_buf, &|| peer_ext_ids)?;
+                stream.write_all(&out_buf[..sz]).await?;
+                stream.flush().await?;
+                am_interested = false;
+            }
+
+            if !peer_choking && am_interested {
+                let cap = peer_reqq.min(MAX_INFLIGHT_REQUESTS);
+                let avail_slots = cap.saturating_sub(peer_inflight.len());
+                if avail_slots > 0 {
+                    let blocks = sched.pick_blocks(
+                        ctx.peer_id_num,
+                        &peer_has,
+                        &peer_inflight,
+                        avail_slots,
+                    );
+                    if !blocks.is_empty() {
+                        for b in blocks {
+                            let req = Request::new(b.piece, b.begin, b.length);
+                            let sz =
+                                Message::Request(req).serialize(&mut out_buf, &|| peer_ext_ids)?;
+                            stream.write_all(&out_buf[..sz]).await?;
+                            peer_inflight.insert(b);
+                        }
+                        stream.flush().await?;
+                    }
+                }
+            }
+        }
+
+        let work_notify = active_guard.sched.as_ref().map(|s| s.work_notifier());
+
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return Ok(()),
+            _ = ctx.got_info_notify.notified(), if active_guard.sched.is_none() => {
+                continue;
+            }
+            _ = async {
+                if let Some(ref n) = work_notify {
+                    n.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                continue;
+            }
+            Ok(have_piece) = have_rx.recv() => {
+                let sz = Message::Have(have_piece).serialize(&mut out_buf, &|| peer_ext_ids)?;
+                stream.write_all(&out_buf[..sz]).await?;
+                stream.flush().await?;
+                continue;
+            }
+            _ = keepalive_interval.tick() => {
+                let sz = Message::KeepAlive.serialize(&mut out_buf, &|| peer_ext_ids)?;
+                stream.write_all(&out_buf[..sz]).await?;
+                stream.flush().await?;
+                continue;
+            }
+            _ = tick_interval.tick() => {
+                // Re-check metadata retries or timed-out block requests periodically.
+                metadata_requested = false;
+                continue;
+            }
+            res = frame_reader.next_frame(&mut stream) => {
+                let (len, frame_buf) = res?;
+                if len == 0 {
+                    // KeepAlive
+                    continue;
+                }
+                let msg_id = frame_buf[4];
+                // Handle BEP 5 DHT Port (msg_id == 9) and BEP 6 Fast extension (13..=17) directly.
+                match msg_id {
+                    9 if len == 3 => {
+                        // BEP 5 DHT Port message: ignore cleanly (no log spam).
+                        continue;
+                    }
+                    14 if len == 1 => {
+                        // HaveAll
+                        peer_have_all = true;
+                        for slot in &mut peer_has {
+                            *slot = true;
+                        }
+                        update_seeder_flag(&peer_has, &mut active_guard);
+                        continue;
+                    }
+                    15 if len == 1 => {
+                        // HaveNone
+                        peer_have_all = false;
+                        for slot in &mut peer_has {
+                            *slot = false;
+                        }
+                        continue;
+                    }
+                    16 if len == 13 => {
+                        // RejectRequest
+                        let idx = u32::from_be_bytes(frame_buf[5..9].try_into().unwrap());
+                        let begin = u32::from_be_bytes(frame_buf[9..13].try_into().unwrap());
+                        let length = u32::from_be_bytes(frame_buf[13..17].try_into().unwrap());
+                        peer_inflight.remove(&BlockRequest { piece: idx, begin, length });
+                        continue;
+                    }
+                    13 | 17 => {
+                        // SuggestPiece / AllowedFast: ignore safely
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let (msg, _) = match Message::deserialize(&frame_buf[..4 + len], &[]) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::debug!("peer {remote_addr} message parse error: {e}");
+                        continue;
+                    }
+                };
+
+                match msg {
+                    Message::KeepAlive => {}
+                    Message::Choke => {
+                        peer_choking = true;
+                        peer_inflight.clear();
+                        if let Some(ref sched) = active_guard.sched {
+                            sched.release_peer_inflight(ctx.peer_id_num);
+                        }
+                    }
+                    Message::Unchoke => {
+                        peer_choking = false;
+                    }
+                    Message::Interested | Message::NotInterested => {}
+                    Message::Have(piece_idx) => {
+                        if let Some(slot) = peer_has.get_mut(piece_idx as usize) {
+                            *slot = true;
+                            update_seeder_flag(&peer_has, &mut active_guard);
+                        } else {
+                            pending_haves.push(piece_idx);
+                        }
+                    }
+                    Message::Bitfield(bf) => {
+                        if peer_has.is_empty() {
+                            peer_raw_bitfield = Some(bf.0.to_vec());
+                        } else {
+                            apply_bitfield(bf.0, &mut peer_has);
+                            update_seeder_flag(&peer_has, &mut active_guard);
+                        }
+                    }
+                    Message::Piece(piece) => {
+                        let (b0, b1) = piece.data();
+                        let total_data_len = b0.len() + b1.len();
+                        if let Some(ref limiter) = ctx.dl_limiter {
+                            limiter.consume(total_data_len).await;
+                        }
+                        peer_inflight.remove(&BlockRequest {
+                            piece: piece.index,
+                            begin: piece.begin,
+                            length: total_data_len as u32,
+                        });
+                        if let Some(ref sched) = active_guard.sched {
+                            let completed = if b1.is_empty() {
+                                sched.on_block_received(piece.index, piece.begin, b0)
+                            } else {
+                                let mut combined = Vec::with_capacity(total_data_len);
+                                combined.extend_from_slice(b0);
+                                combined.extend_from_slice(b1);
+                                sched.on_block_received(piece.index, piece.begin, &combined)
+                            };
+                            if let Some(done_idx) = completed {
+                                let _ = ctx.have_tx.send(done_idx);
+                            }
+                        }
+                    }
+                    Message::Request(req) => {
+                        if !ctx.disable_upload
+                            && req.length > 0
+                            && (req.length as usize) <= 64 * 1024
+                            && let Some(ref sched) = active_guard.sched
+                        {
+                            let mut block = vec![0u8; req.length as usize];
+                            if let Some(n) = sched.cache().read_complete_piece_range(
+                                req.index as usize,
+                                req.begin as usize,
+                                &mut block,
+                            ) && n == block.len()
+                            {
+                                if let Some(ref limiter) = ctx.ul_limiter {
+                                    limiter.consume(n).await;
+                                }
+                                let wp = WirePiece::from_data(req.index, req.begin, &block);
+                                let needed = 13 + n;
+                                if out_buf.len() < needed {
+                                    out_buf.resize(needed, 0);
+                                }
+                                let sz =
+                                    Message::Piece(wp).serialize(&mut out_buf, &|| peer_ext_ids)?;
+                                stream.write_all(&out_buf[..sz]).await?;
+                                stream.flush().await?;
+                                ctx.stats.bytes_written.fetch_add(n as i64, Ordering::Relaxed);
+                                ctx.stats
+                                    .bytes_written_data
+                                    .fetch_add(n as i64, Ordering::Relaxed);
+                                ctx.stats.chunks_written.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Message::Cancel(_) => {}
+                    Message::Extended(ext) => match ext {
+                        ExtendedMessage::Handshake(ehs) => {
+                            peer_ext_ids = ehs.m;
+                            tracing::debug!(
+                                "peer {remote_addr} ext_hs ut_meta={:?} meta_sz={:?} reqq={:?} v={:?}",
+                                peer_ext_ids.ut_metadata,
+                                ehs.metadata_size,
+                                ehs.reqq,
+                                ehs.v.as_ref().map(|b| String::from_utf8_lossy(b.0))
+                            );
+                            if let Some(reqq) = ehs.reqq
+                                && reqq > 0
+                            {
+                                peer_reqq = (reqq as usize).clamp(4, 64);
+                            }
+                            if let Some(msize) = ehs.metadata_size {
+                                ctx.metadata_assembler.set_total_size(msize as usize);
+                                metadata_requested = false;
+                            }
+                        }
+                        ExtendedMessage::UtMetadata(um) => match um {
+                            UtMetadata::Request(piece) => {
+                                if let Some(info_bytes) = (ctx.get_info_bytes)() {
+                                    let start = (piece as usize) * BLOCK_SIZE;
+                                    if start < info_bytes.len() {
+                                        let end = (start + BLOCK_SIZE).min(info_bytes.len());
+                                        let data = UtMetadataData::from_bytes(
+                                            piece,
+                                            info_bytes.len() as u32,
+                                            ByteBuf(&info_bytes[start..end]),
+                                        );
+                                        let reply = Message::Extended(ExtendedMessage::UtMetadata(
+                                            UtMetadata::Data(data),
+                                        ));
+                                        if let Ok(sz) =
+                                            reply.serialize(&mut out_buf, &|| peer_ext_ids)
+                                        {
+                                            stream.write_all(&out_buf[..sz]).await?;
+                                            stream.flush().await?;
+                                        }
+                                    } else {
+                                        let reply = Message::Extended(ExtendedMessage::UtMetadata(
+                                            UtMetadata::Reject(piece),
+                                        ));
+                                        if let Ok(sz) =
+                                            reply.serialize(&mut out_buf, &|| peer_ext_ids)
+                                        {
+                                            stream.write_all(&out_buf[..sz]).await?;
+                                            stream.flush().await?;
+                                        }
+                                    }
+                                } else {
+                                    let reply = Message::Extended(ExtendedMessage::UtMetadata(
+                                        UtMetadata::Reject(piece),
+                                    ));
+                                    if let Ok(sz) = reply.serialize(&mut out_buf, &|| peer_ext_ids)
+                                    {
+                                        stream.write_all(&out_buf[..sz]).await?;
+                                        stream.flush().await?;
+                                    }
+                                }
+                            }
+                            UtMetadata::Data(d) => {
+                                let piece = d.piece();
+                                let mut chunk = vec![0u8; d.len()];
+                                d.copy_to_slice(&mut chunk);
+                                // Total size was already stored from handshake or can be inferred from UtMetadata
+                                // Wait: UtMetadataData keeps total_size private in librqbit-peer-protocol;
+                                // extract total_size directly from the raw bencode header in frame_buf.
+                                let total_size = extract_ut_metadata_total_size(&frame_buf[6..4 + len])
+                                    .unwrap_or(chunk.len());
+                                if let Some(info_bytes) =
+                                    ctx.metadata_assembler.on_piece(piece, total_size, chunk)
+                                {
+                                    if TorrentMetaInfo::from_info_bytes(
+                                        info_bytes.clone(),
+                                        Some(ctx.info_hash),
+                                    )
+                                    .is_ok()
+                                    {
+                                        (ctx.on_metadata_resolved)(info_bytes);
+                                    }
+                                } else {
+                                    metadata_requested = false;
+                                }
+                            }
+                            UtMetadata::Reject(_) => {
+                                metadata_requested = false;
+                            }
+                        },
+                        ExtendedMessage::UtPex(pex) => {
+                            if !ctx.disable_pex {
+                                for peer in pex.added_peers() {
+                                    let _ = ctx.on_pex_peers.send(peer.addr);
+                                }
+                            }
+                        }
+                        ExtendedMessage::Dyn(_, _) => {}
+                    },
+                }
+            }
+        }
+    }
+}
+
+fn apply_bitfield(raw: &[u8], peer_has: &mut [bool]) {
+    for (idx, slot) in peer_has.iter_mut().enumerate() {
+        let byte_idx = idx / 8;
+        let bit_idx = 7 - (idx % 8);
+        if let Some(&b) = raw.get(byte_idx)
+            && (b & (1 << bit_idx)) != 0
+        {
+            *slot = true;
+        }
+    }
+}
+
+fn update_seeder_flag(peer_has: &[bool], guard: &mut impl HasSeederFlag) {
+    if !peer_has.is_empty() && peer_has.iter().all(|&has| has) && !guard.is_seeder() {
+        guard.mark_seeder();
+    }
+}
+
+trait HasSeederFlag {
+    fn is_seeder(&self) -> bool;
+    fn mark_seeder(&mut self);
+}
+
+/// Builds a BEP 10 extended handshake frame (sorted bencode keys, skipping `ut_pex` when disabled).
+fn build_extended_handshake_frame(
+    listen_port: u16,
+    metadata_size: Option<usize>,
+    disable_pex: bool,
+) -> Vec<u8> {
+    let my_ids = PeerExtendedMessageIds::my();
+    let ut_meta = my_ids.ut_metadata.unwrap_or(3);
+    let mut dict = Vec::with_capacity(128);
+    dict.push(b'd');
+    // "m" dictionary (sorted keys: ut_metadata < ut_pex)
+    dict.extend_from_slice(b"1:md");
+    dict.extend_from_slice(format!("11:ut_metadatai{ut_meta}e").as_bytes());
+    if !disable_pex {
+        let ut_pex = my_ids.ut_pex.unwrap_or(4);
+        dict.extend_from_slice(format!("6:ut_pexi{ut_pex}e").as_bytes());
+    }
+    dict.push(b'e');
+    // Sorted remaining top-level keys: metadata_size, p, reqq, v
+    if let Some(sz) = metadata_size {
+        dict.extend_from_slice(format!("13:metadata_sizei{sz}e").as_bytes());
+    }
+    if listen_port > 0 {
+        dict.extend_from_slice(format!("1:pi{listen_port}e").as_bytes());
+    }
+    dict.extend_from_slice(b"4:reqqi250e");
+    dict.extend_from_slice(format!("1:v{}:{CLIENT_VERSION}", CLIENT_VERSION.len()).as_bytes());
+    dict.push(b'e');
+
+    let msg_len = 2 + dict.len(); // msg_id=20 (Extended) + ext_id=0 (Handshake)
+    let mut frame = Vec::with_capacity(4 + msg_len);
+    frame.extend_from_slice(&(msg_len as u32).to_be_bytes());
+    frame.push(20);
+    frame.push(0);
+    frame.extend_from_slice(&dict);
+    frame
+}
+
+fn extract_ut_metadata_total_size(payload: &[u8]) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct Header {
+        total_size: Option<usize>,
+    }
+    let mut de = librqbit_bencode::BencodeDeserializer::new_from_buf(payload);
+    let hdr = <Header as serde::Deserialize>::deserialize(&mut de).ok()?;
+    hdr.total_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frame_reader_is_cancel_safe_under_fragmentation() {
+        let (mut writer, mut reader) = tokio::io::duplex(2048);
+        let frames: Vec<Vec<u8>> = (0..40u32)
+            .map(|i| {
+                let mut payload = vec![7u8]; // Piece msg_id
+                payload.extend_from_slice(&i.to_be_bytes());
+                payload.extend_from_slice(&0u32.to_be_bytes());
+                payload.resize(9 + BLOCK_SIZE, (i & 0xFF) as u8);
+                let mut frame = Vec::with_capacity(4 + payload.len());
+                frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                frame.extend_from_slice(&payload);
+                frame
+            })
+            .collect();
+
+        let expected = frames.clone();
+        let writer_task = tokio::spawn(async move {
+            for f in frames {
+                // Deliberately split across odd boundaries with sleeps so select! cancels mid-frame.
+                let mut off = 0;
+                for step in [1, 2, 137, 1024, 513, 4096] {
+                    if off >= f.len() {
+                        break;
+                    }
+                    let end = (off + step).min(f.len());
+                    writer.write_all(&f[off..end]).await.unwrap();
+                    off = end;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                while off < f.len() {
+                    let end = (off + 777).min(f.len());
+                    writer.write_all(&f[off..end]).await.unwrap();
+                    off = end;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+
+        let mut fr = FrameReader::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        let mut got_idx = 0usize;
+        while got_idx < expected.len() {
+            tokio::select! {
+                _ = tick.tick() => {
+                    // Repeatedly cancel `next_frame` mid-read!
+                }
+                res = fr.next_frame(&mut reader) => {
+                    let (len, bytes) = res.unwrap();
+                    assert_eq!(len, expected[got_idx].len() - 4);
+                    assert_eq!(bytes.as_ref(), expected[got_idx].as_slice());
+                    got_idx += 1;
+                }
+            }
+        }
+        writer_task.await.unwrap();
+    }
+}
