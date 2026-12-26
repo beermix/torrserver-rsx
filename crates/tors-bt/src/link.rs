@@ -385,6 +385,11 @@ impl TorrentMetaInfo {
     }
 }
 
+/// Returns true if `path` has a playable video or audio extension.
+pub fn is_playable_media_path(path: &str) -> bool {
+    media_category(path).is_some()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MediaCategory {
     Video,

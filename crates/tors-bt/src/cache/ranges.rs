@@ -40,19 +40,35 @@ pub fn merge_ranges(ranges: &[PieceRange]) -> Vec<PieceRange> {
 /// Protects the beginning and end (`max(piece_length, 8 MiB)`) of files currently being read
 /// (matching Go `Cache.isIdInFileBE`).
 pub fn is_id_in_file_be(ranges: &[PieceRange], piece_id: usize, piece_length: u64) -> bool {
-    if piece_length == 0 {
+    is_id_in_file_be_capped(ranges, piece_id, piece_length, piece_length.max(8 << 20))
+}
+
+/// Same as `is_id_in_file_be`, but allows capping the per-edge protection window for small caches
+/// and prevents spilling past the last byte of a piece-aligned file into the next file.
+pub fn is_id_in_file_be_capped(
+    ranges: &[PieceRange],
+    piece_id: usize,
+    piece_length: u64,
+    keep_bytes: u64,
+) -> bool {
+    if piece_length == 0 || keep_bytes == 0 {
         return false;
     }
-    let keep_bytes = piece_length.max(8 << 20);
     for rng in ranges {
+        if rng.file_length == 0 {
+            continue;
+        }
         let ss = (rng.file_offset / piece_length) as usize;
-        let se = (rng.file_offset.saturating_add(keep_bytes) / piece_length) as usize;
-
         let file_end = rng.file_offset.saturating_add(rng.file_length);
-        let es = (file_end.saturating_sub(keep_bytes) / piece_length) as usize;
-        let ee = (file_end / piece_length) as usize;
+        let ee = (file_end.saturating_sub(1) / piece_length) as usize;
+        let se = (rng
+            .file_offset
+            .saturating_add(keep_bytes)
+            .min(file_end.saturating_sub(1))
+            / piece_length) as usize;
+        let es = (file_end.saturating_sub(keep_bytes).max(rng.file_offset) / piece_length) as usize;
 
-        if (piece_id >= ss && piece_id < se) || (piece_id >= es && piece_id <= ee) {
+        if (piece_id >= ss && piece_id <= se) || (piece_id >= es && piece_id <= ee) {
             return true;
         }
     }

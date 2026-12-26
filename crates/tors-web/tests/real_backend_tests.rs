@@ -802,9 +802,17 @@ async fn test_http_next_episode_prefetch_instant_switch() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    // Check cache bound stays near CacheSize during rolling prefetch.
+    let cs = torr.cache_state().unwrap();
+    assert!(
+        cs.filled <= (8 * 1024 * 1024) + (2 * piece_len as i64),
+        "HTTP rolling prefetch exceeded CacheSize: filled={}",
+        cs.filled
+    );
+
     drop(body);
 
-    // Switch to Ep02: preload must be instant (< 250ms) and Range 206 must return exact bytes.
+    // Switch to Ep02: preload must be instant (< 250ms) and Range 206 (head + forward skip) exact.
     let t0 = tokio::time::Instant::now();
     let preload_resp = app
         .clone()
@@ -837,6 +845,26 @@ async fn test_http_next_episode_prefetch_instant_switch() {
     assert_eq!(r_resp.status(), StatusCode::PARTIAL_CONTENT);
     let r_bytes = r_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&r_bytes[..], &ep2[..4096]);
+
+    // Forward skip ("skip intro") inside prefetched Ep02 must also be instant.
+    let skip_start = piece_len * 2;
+    let skip_end = skip_start + 4095;
+    let t1 = tokio::time::Instant::now();
+    let s_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/stream/Ep02.mkv?link={hash}&index=2&play"))
+                .header(header::RANGE, format!("bytes={skip_start}-{skip_end}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let s_bytes = s_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(t1.elapsed() < Duration::from_millis(250));
+    assert_eq!(&s_bytes[..], &ep2[skip_start..=skip_end]);
 
     cancel.cancel();
     backend.shutdown();

@@ -24,7 +24,7 @@ use crate::link::InfoHash;
 use crate::state::{CacheState, ItemState, PiecePriority, ReaderState};
 
 pub use piece::{BLOCK_SIZE, DiskPiece, MemPiece, Piece};
-pub use ranges::{PieceRange, in_ranges, is_id_in_file_be, merge_ranges};
+pub use ranges::{PieceRange, in_ranges, is_id_in_file_be, is_id_in_file_be_capped, merge_ranges};
 pub use reader::{SyncTorrReader, TorrReader};
 pub use stream_buffer::BufferedStreamReader;
 
@@ -468,6 +468,10 @@ impl Cache {
         self.prefetch_protected.read().clone()
     }
 
+    pub fn reader_read_ahead_pct(&self) -> i32 {
+        self.reader_read_ahead.load(Ordering::Acquire)
+    }
+
     pub fn adjust_ra(&self, readahead: i64) {
         for r in self.readers_snapshot() {
             if r.is_prefetch.load(Ordering::Acquire) {
@@ -490,6 +494,10 @@ impl Cache {
     }
 
     fn collect_active_ranges(&self) -> Vec<PieceRange> {
+        self.collect_active_ranges_split().0
+    }
+
+    fn collect_active_ranges_split(&self) -> (Vec<PieceRange>, Vec<PieceRange>) {
         let readers = self.readers_snapshot();
         let total = readers.len();
         let use_count = readers
@@ -499,14 +507,19 @@ impl Cache {
             .max(1);
         let cap = self.capacity();
         let rah_pct = self.reader_read_ahead.load(Ordering::Acquire);
-        let mut ranges = Vec::new();
+        let mut all_ranges = Vec::new();
+        let mut fg_ranges = Vec::new();
         for r in &readers {
             r.check_reader(total);
             if r.is_use() {
-                ranges.push(r.get_pieces_range(cap, rah_pct, use_count, self.piece_length));
+                let rng = r.get_pieces_range(cap, rah_pct, use_count, self.piece_length);
+                all_ranges.push(rng);
+                if !r.is_prefetch.load(Ordering::Acquire) {
+                    fg_ranges.push(rng);
+                }
             }
         }
-        merge_ranges(&ranges)
+        (merge_ranges(&all_ranges), merge_ranges(&fg_ranges))
     }
 
     pub fn trigger_clean_async(self: &Arc<Self>) {
@@ -583,8 +596,15 @@ impl Cache {
         let Some(pieces) = self.pieces_snapshot() else {
             return Vec::new();
         };
-        let ranges = self.collect_active_ranges();
+        let (ranges, fg_ranges) = self.collect_active_ranges_split();
         let protected = self.prefetch_protected.read().clone();
+        let cap = self.capacity().max(0) as u64;
+        // On normal caches (>= 64 MiB), keep the full 8 MiB head/tail protection matching Go;
+        // on tiny caches, cap each edge to cap/8 so head+tail cannot consume 100% of RAM.
+        let keep_bytes = self
+            .piece_length
+            .max(8 << 20)
+            .min((cap / 8).max(self.piece_length));
 
         let mut candidates = Vec::new();
         let mut fill = 0i64;
@@ -598,11 +618,9 @@ impl Cache {
             }
             let protect_prefetch = !protected.is_empty() && in_ranges(&protected, p.id);
             let protect = protect_prefetch
-                || if !ranges.is_empty() {
-                    in_ranges(&ranges, p.id) || is_id_in_file_be(&ranges, p.id, self.piece_length)
-                } else {
-                    is_id_in_file_be(&ranges, p.id, self.piece_length)
-                };
+                || (!ranges.is_empty() && in_ranges(&ranges, p.id))
+                || (!fg_ranges.is_empty()
+                    && is_id_in_file_be_capped(&fg_ranges, p.id, self.piece_length, keep_bytes));
             if sz > 0 && !protect {
                 candidates.push(Arc::clone(p));
             }

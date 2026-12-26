@@ -81,10 +81,73 @@ struct MutableMeta {
     expired_at: Instant,
 }
 
+/// Grace window kept after a player finishes reading the current episode to EOF (e.g. Vimu
+/// buffering the final 1-2 minutes locally on TV) while the next episode is already cached.
+const NEXT_EPISODE_EOF_GRACE_SECS: u64 = 180;
+
 struct NextPrefetchState {
     source_file_id: i32,
     target_file_id: i32,
+    target_budget: Arc<AtomicU64>,
+    applied_budget: u64,
+    wake: Arc<Notify>,
     cancel: CancellationToken,
+}
+
+/// Splits a dynamic next-episode RAM budget into `(head_end, tail_start, tail_end)`.
+/// Once `total_budget` exceeds the tail index window (`max(piece_length, 8 MiB)`),
+/// the tail index is reserved first and the remaining budget grows the head sequentially.
+fn compute_next_episode_window(
+    total_budget: u64,
+    next_file_len: u64,
+    piece_length: u64,
+) -> (u64, u64, u64) {
+    if next_file_len == 0 || total_budget == 0 {
+        return (0, next_file_len, next_file_len);
+    }
+    let tail_window = piece_length.max(8 << 20);
+    if next_file_len > tail_window && total_budget > tail_window {
+        let tail_start = next_file_len - tail_window;
+        let head_end = (total_budget - tail_window).min(tail_start);
+        (head_end, tail_start, next_file_len)
+    } else {
+        let head_end = total_budget.min(next_file_len);
+        (head_end, next_file_len, next_file_len)
+    }
+}
+
+fn build_prefetch_protected_ranges(
+    next_file: &TorrentFileInfo,
+    head_end: u64,
+    tail_start: u64,
+    tail_end: u64,
+    plen: u64,
+) -> Vec<PieceRange> {
+    if plen == 0 || next_file.length == 0 {
+        return Vec::new();
+    }
+    let mut protected = Vec::new();
+    if head_end > 0 {
+        let p_start = (next_file.offset / plen) as usize;
+        let p_end = (next_file.offset.saturating_add(head_end - 1) / plen) as usize;
+        protected.push(PieceRange {
+            start: p_start,
+            end: p_end,
+            file_offset: next_file.offset,
+            file_length: next_file.length,
+        });
+    }
+    if tail_start > head_end && tail_end > tail_start {
+        let p_start = (next_file.offset.saturating_add(tail_start) / plen) as usize;
+        let p_end = (next_file.offset.saturating_add(tail_end - 1) / plen) as usize;
+        protected.push(PieceRange {
+            start: p_start,
+            end: p_end,
+            file_offset: next_file.offset,
+            file_length: next_file.length,
+        });
+    }
+    protected
 }
 
 /// An active or DB-backed torrent managed by `BtServer`.
@@ -710,24 +773,53 @@ impl Torrent {
             .map(|s| s.disconnect_timeout_secs.load(Ordering::Relaxed).max(1) as u64)
             .unwrap_or(30);
         let weak = Arc::downgrade(self);
-        let on_close = Arc::new(move || {
-            if let Some(t) = weak.upgrade() {
+        let file_id = file.api_id;
+        let file_len = file.length;
+
+        let mut reader = cache
+            .new_reader(file.offset, file.length, responsive, None)
+            .ok_or_else(|| anyhow::anyhow!("cannot create torrent reader"))?;
+        reader.set_file_id(file_id);
+        reader.set_readahead(16 << 20);
+        reader.set_on_close_with_progress(Arc::new(move |final_off, bytes_read| {
+            let Some(t) = weak.upgrade() else {
+                return;
+            };
+            let min_read = (file_len / 20).min(1 << 20).max(1);
+            let reached_eof = file_len > 0
+                && final_off >= (file_len.saturating_mul(98)) / 100
+                && bytes_read >= min_read;
+            let cached_target = if reached_eof {
+                t.next_prefetch
+                    .lock()
+                    .as_ref()
+                    .filter(|st| st.source_file_id == file_id)
+                    .map(|st| st.target_file_id)
+            } else {
+                None
+            };
+            if let Some(target_id) = cached_target {
+                let grace = timeout_secs.max(NEXT_EPISODE_EOF_GRACE_SECS);
+                t.add_expired_time(Duration::from_secs(grace));
+                tracing::info!(
+                    "Extending disconnect timeout to {}s after EOF of file {} (next episode {} cached)",
+                    grace,
+                    file_id,
+                    target_id
+                );
+            } else {
                 t.add_expired_time(Duration::from_secs(timeout_secs));
             }
-        });
-
-        let reader = cache
-            .new_reader(file.offset, file.length, responsive, Some(on_close))
-            .ok_or_else(|| anyhow::anyhow!("cannot create torrent reader"))?;
-        reader.set_file_id(file.api_id);
-        reader.set_readahead(16 << 20);
+        }));
 
         // Cancel/clear stale next-episode prefetch when switching to the target episode
-        // or jumping to an unrelated file (after the new reader is registered so pieces stay protected).
+        // or jumping to an unrelated playable media file (ignoring external subtitles/nfo/images).
+        // Done after the new reader is registered so pieces stay protected across the switch.
+        let is_media = crate::link::is_playable_media_path(&file.path);
         let cancel_old = {
             let mut pf = self.next_prefetch.lock();
             if let Some(st) = pf.as_ref()
-                && (st.target_file_id == file.api_id || st.source_file_id != file.api_id)
+                && (st.target_file_id == file_id || (st.source_file_id != file_id && is_media))
             {
                 let old = pf.take();
                 old.map(|o| o.cancel)
@@ -738,6 +830,9 @@ impl Torrent {
         if let Some(old_cancel) = cancel_old {
             old_cancel.cancel();
             cache.clear_prefetch_protected();
+            // Reset any extended EOF grace back to normal disconnect timeout now that the user switched.
+            let mut f = self.fields.lock();
+            f.expired_at = Instant::now() + Duration::from_secs(timeout_secs);
         }
         Ok(reader)
     }
@@ -1463,23 +1558,46 @@ impl Torrent {
         self.next_prefetch.lock().as_ref().map(|p| p.target_file_id)
     }
 
+    /// Returns the current dynamic RAM budget assigned to next-episode prefetching.
+    pub fn prefetch_budget_bytes(&self) -> u64 {
+        self.next_prefetch
+            .lock()
+            .as_ref()
+            .map(|p| p.target_budget.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
     fn maybe_trigger_next_episode_prefetch(self: &Arc<Self>, cache: &Arc<Cache>) {
-        let Some(shared) = self.shared.as_ref() else {
+        if self.shared.is_none() {
             return;
-        };
+        }
         let Some(meta) = self.meta.read().clone() else {
             return;
         };
-        if meta.piece_length == 0 || cache.capacity() < (meta.piece_length as i64) * 2 {
+        let cap = cache.capacity().max(0) as u64;
+        let plen = meta.piece_length;
+        if plen == 0 || cap < plen.saturating_mul(2) {
             return;
         }
 
-        let mut trigger: Option<(i32, TorrentFileInfo)> = None;
-        for (file_id, off, file_len, bytes_read) in cache.active_foreground_readers_progress() {
+        let progress = cache.active_foreground_readers_progress();
+        if progress.is_empty() {
+            // Keep existing prefetch protected during short gaps between episodes.
+            return;
+        }
+
+        let rah_pct = cache.reader_read_ahead_pct().clamp(5, 100) as u64;
+        let ahead_window = cap.saturating_mul(rah_pct) / 100;
+        let be_each = plen.max(8 << 20).min((cap / 8).max(plen));
+        // Reserve head file_be window of the current episode + 2 in-flight pieces so Ep1 + Ep2 stay <= CacheSize.
+        let reserve = be_each.saturating_add(plen.saturating_mul(2)).min(cap / 2);
+
+        let mut best: Option<(i32, u64)> = None;
+        let mut active_source_low_budget = false;
+        let current_source_id = self.next_prefetch.lock().as_ref().map(|s| s.source_file_id);
+
+        for (file_id, off, file_len, bytes_read) in progress {
             if file_len == 0 {
-                continue;
-            }
-            if off < (file_len.saturating_mul(85)) / 100 {
                 continue;
             }
             // Ignore small tail metadata probes (e.g. MKV/MP4 Cues read right after open at 0:00).
@@ -1487,179 +1605,265 @@ impl Torrent {
             if bytes_read < min_read {
                 continue;
             }
-            if let Some(next_file) = meta.find_next_playlist_file(file_id) {
-                trigger = Some((file_id, next_file.clone()));
-                break;
+            let remaining = file_len.saturating_sub(off);
+            let spare = ahead_window.saturating_sub(remaining);
+            let budget = spare.saturating_sub(reserve);
+
+            if current_source_id == Some(file_id) && budget < plen {
+                active_source_low_budget = true;
+            }
+            if budget >= plen
+                && best.is_none_or(|(_, best_b)| budget > best_b)
+            {
+                best = Some((file_id, budget));
             }
         }
-        let Some((source_file_id, next_file)) = trigger else {
+
+        let Some((source_file_id, raw_budget)) = best else {
+            // User rewound the current episode back where it needs the full cache: reclaim RAM!
+            if active_source_low_budget {
+                let cancelled = self.next_prefetch.lock().take();
+                if let Some(old) = cancelled {
+                    tracing::info!(
+                        "Reclaiming next-episode prefetch for {} (file {} -> {}) after rewind",
+                        self.info_hash,
+                        old.source_file_id,
+                        old.target_file_id
+                    );
+                    old.cancel.cancel();
+                    cache.clear_prefetch_protected();
+                    cache.trigger_clean_async();
+                }
+            }
+            return;
+        };
+
+        let Some(next_file) = meta.find_next_playlist_file(source_file_id).cloned() else {
             return;
         };
         if next_file.length == 0 {
             return;
         }
+        let clamped_budget = raw_budget.min(next_file.length);
 
-        let child_cancel = {
+        let existing_action = {
             let mut pf = self.next_prefetch.lock();
-            if let Some(existing) = pf.as_ref() {
-                if existing.source_file_id == source_file_id
-                    && existing.target_file_id == next_file.api_id
-                {
-                    return;
+            if let Some(st) = pf.as_mut()
+                && st.source_file_id == source_file_id
+                && st.target_file_id == next_file.api_id
+            {
+                let grew = clamped_budget >= st.applied_budget.saturating_add(plen)
+                    || (clamped_budget == next_file.length && st.applied_budget < next_file.length);
+                let shrank = clamped_budget.saturating_add(plen) <= st.applied_budget;
+                if grew || shrank {
+                    st.applied_budget = clamped_budget;
+                    st.target_budget.store(clamped_budget, Ordering::Release);
+                    let (h_end, t_start, t_end) =
+                        compute_next_episode_window(clamped_budget, next_file.length, plen);
+                    cache.set_prefetch_protected(build_prefetch_protected_ranges(
+                        &next_file, h_end, t_start, t_end, plen,
+                    ));
+                    if shrank {
+                        cache.trigger_clean_async();
+                    }
+                    st.wake.notify_one();
                 }
-                existing.cancel.cancel();
+                true
+            } else {
+                if let Some(old) = pf.take() {
+                    old.cancel.cancel();
+                    cache.clear_prefetch_protected();
+                }
+                false
             }
-            let c = self.closed.child_token();
-            *pf = Some(NextPrefetchState {
-                source_file_id,
-                target_file_id: next_file.api_id,
-                cancel: c.clone(),
-            });
-            c
         };
-
-        let cap = cache.capacity();
-        let cfg_preload_pct = shared.config.preload_cache;
-        let raw_size = if cfg_preload_pct > 0 {
-            ((cap as f64) * (cfg_preload_pct as f64) / 100.0) as i64
-        } else {
-            (cap / 4).min(32 << 20)
-        };
-        // Cap to <= 35% of cache so the currently playing episode keeps >= 65%.
-        let max_budget = (cap * 35 / 100).max(meta.piece_length as i64);
-        let mut size = raw_size.min(max_budget).max(meta.piece_length as i64);
-        if (size as u64) > next_file.length {
-            size = next_file.length as i64;
+        if existing_action {
+            return;
         }
 
-        let start_end = meta.piece_length.max(8 << 20);
-        let head_end = if (size as u64) > start_end {
-            (size as u64) - start_end
-        } else {
-            size as u64
-        }
-        .min(next_file.length);
-        let tail_start = next_file.length.saturating_sub(start_end);
-        let tail_end = next_file.length;
-
-        let plen = meta.piece_length;
-        let mut protected = Vec::new();
-        if head_end > 0 {
-            let p_start = (next_file.offset / plen) as usize;
-            let p_end = (next_file.offset.saturating_add(head_end - 1) / plen) as usize;
-            protected.push(PieceRange {
-                start: p_start,
-                end: p_end,
-                file_offset: next_file.offset,
-                file_length: next_file.length,
-            });
-        }
-        if tail_start > head_end && tail_end > tail_start {
-            let p_start = (next_file.offset.saturating_add(tail_start) / plen) as usize;
-            let p_end = (next_file.offset.saturating_add(tail_end - 1) / plen) as usize;
-            protected.push(PieceRange {
-                start: p_start,
-                end: p_end,
-                file_offset: next_file.offset,
-                file_length: next_file.length,
-            });
-        }
-        cache.set_prefetch_protected(protected);
+        let target_budget = Arc::new(AtomicU64::new(clamped_budget));
+        let wake = Arc::new(Notify::new());
+        let child_cancel = self.closed.child_token();
+        let (init_head, init_tail_start, init_tail_end) =
+            compute_next_episode_window(clamped_budget, next_file.length, plen);
+        cache.set_prefetch_protected(build_prefetch_protected_ranges(
+            &next_file,
+            init_head,
+            init_tail_start,
+            init_tail_end,
+            plen,
+        ));
+        *self.next_prefetch.lock() = Some(NextPrefetchState {
+            source_file_id,
+            target_file_id: next_file.api_id,
+            target_budget: Arc::clone(&target_budget),
+            applied_budget: clamped_budget,
+            wake: Arc::clone(&wake),
+            cancel: child_cancel.clone(),
+        });
 
         tracing::info!(
-            "Next-episode prefetch started for {} (file {} -> {}, {} bytes)",
+            "Next-episode rolling prefetch started for {} (file {} -> {}, budget={} bytes, head={} bytes, tail={} bytes)",
             self.info_hash,
             source_file_id,
             next_file.api_id,
-            size
+            clamped_budget,
+            init_head,
+            init_tail_end.saturating_sub(init_tail_start)
         );
 
         let hash = self.info_hash;
         let cache_bg = Arc::clone(cache);
         let target_id = next_file.api_id;
         tokio::spawn(async move {
-            let work = async {
-                let tail_handle = if tail_start > head_end {
-                    let c_tail = Arc::clone(&cache_bg);
-                    let f_tail = next_file.clone();
-                    let tok = child_cancel.clone();
-                    Some(tokio::spawn(async move {
-                        let Some(mut r_tail) = c_tail.new_prefetch_reader(
-                            f_tail.api_id,
-                            f_tail.offset,
-                            f_tail.length,
-                            tail_start,
-                            tail_end,
-                            true,
-                        ) else {
-                            return;
-                        };
-                        r_tail.set_cancellation(tok.clone());
+            let mut head_cursor: u64 = 0;
+            let mut tail_done = false;
+            let mut tmp = vec![0u8; 32_768];
+
+            while !child_cancel.is_cancelled() && !cache_bg.is_closed() {
+                let cur_budget = target_budget.load(Ordering::Acquire);
+                let (mut desired_head, tail_start, tail_end) =
+                    compute_next_episode_window(cur_budget, next_file.length, plen);
+
+                // Reconcile cursors with actual cache state so evicted pieces after a rewind/shrink
+                // are re-fetched when the budget grows again.
+                if head_cursor > desired_head {
+                    head_cursor = desired_head;
+                }
+                if head_cursor > 0 {
+                    let max_p = (next_file.offset.saturating_add(head_cursor - 1) / plen) as usize;
+                    let first_p = (next_file.offset / plen) as usize;
+                    for pid in first_p..=max_p {
+                        if !cache_bg.is_piece_complete(pid) {
+                            let piece_rel = ((pid as u64) * plen).saturating_sub(next_file.offset);
+                            head_cursor = piece_rel.min(head_cursor);
+                            break;
+                        }
+                    }
+                }
+                if tail_done && tail_end > tail_start {
+                    let t_first = (next_file.offset.saturating_add(tail_start) / plen) as usize;
+                    let t_last = (next_file.offset.saturating_add(tail_end - 1) / plen) as usize;
+                    if (t_first..=t_last).any(|pid| !cache_bg.is_piece_complete(pid)) {
+                        tail_done = false;
+                    }
+                }
+
+                // Step A: fetch tail index window first once budget exceeds tail_window.
+                if !tail_done && tail_end > tail_start {
+                    if let Some(mut r_tail) = cache_bg.new_prefetch_reader(
+                        target_id,
+                        next_file.offset,
+                        next_file.length,
+                        tail_start,
+                        tail_end,
+                        true,
+                    ) {
+                        r_tail.set_cancellation(child_cancel.clone());
                         let mut off = tail_start;
-                        let mut tmp = vec![0u8; 32_768];
-                        while off < tail_end && !tok.is_cancelled() {
+                        let mut tail_ok = true;
+                        while off < tail_end && !child_cancel.is_cancelled() {
+                            // If budget shrank below tail threshold mid-flight, stop fetching tail.
+                            let latest_b = target_budget.load(Ordering::Acquire);
+                            let (_, l_ts, l_te) =
+                                compute_next_episode_window(latest_b, next_file.length, plen);
+                            if l_te <= l_ts {
+                                tail_ok = false;
+                                break;
+                            }
                             match r_tail.read(&mut tmp).await {
-                                Ok(0) | Err(_) => break,
+                                Ok(0) | Err(_) => {
+                                    tail_ok = false;
+                                    break;
+                                }
                                 Ok(n) => off += n as u64,
                             }
                         }
-                    }))
-                } else {
-                    None
-                };
+                        if tail_ok && off >= tail_end {
+                            tail_done = true;
+                            tracing::debug!(
+                                "Next-episode tail index prefetched for {} (file {}, {} bytes)",
+                                hash,
+                                target_id,
+                                tail_end - tail_start
+                            );
+                        }
+                    }
+                    continue;
+                }
 
-                if head_end > 0
-                    && let Some(mut r_head) = cache_bg.new_prefetch_reader(
-                        next_file.api_id,
+                // Step B: progressively fill the head of the next episode up to desired_head.
+                if head_cursor < desired_head {
+                    if let Some(mut r_head) = cache_bg.new_prefetch_reader(
+                        target_id,
                         next_file.offset,
                         next_file.length,
-                        0,
-                        head_end,
+                        head_cursor,
+                        desired_head,
                         true,
-                    )
-                {
-                    r_head.set_cancellation(child_cancel.clone());
-                    let mut off = 0u64;
-                    let mut tmp = vec![0u8; 32_768];
-                    while off < head_end && !child_cancel.is_cancelled() {
-                        match r_head.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => off += n as u64,
+                    ) {
+                        r_head.set_cancellation(child_cancel.clone());
+                        while head_cursor < desired_head && !child_cancel.is_cancelled() {
+                            match r_head.read(&mut tmp).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    head_cursor += n as u64;
+                                    let latest_b = target_budget.load(Ordering::Acquire);
+                                    let (l_head, l_ts, l_te) = compute_next_episode_window(
+                                        latest_b,
+                                        next_file.length,
+                                        plen,
+                                    );
+                                    if !tail_done && l_te > l_ts {
+                                        // Budget just crossed tail threshold: grab tail Cues first!
+                                        break;
+                                    }
+                                    if l_head != desired_head {
+                                        desired_head = l_head;
+                                        r_head.set_max_end_offset(desired_head);
+                                    }
+                                    if head_cursor >= desired_head {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                if let Some(h) = tail_handle {
-                    let _ = h.await;
-                }
-            };
-
-            match tokio::time::timeout(Duration::from_secs(90), work).await {
-                Ok(()) if !child_cancel.is_cancelled() => {
+                // Step C: if entire file is prefetched, exit; otherwise wait for budget growth or cancel.
+                let full_done = head_cursor >= next_file.length
+                    || (tail_done && head_cursor >= tail_start);
+                if full_done {
                     tracing::info!(
-                        "Next-episode prefetch completed for {} (file {} -> {}, {} bytes)",
+                        "Next-episode rolling prefetch completed full file for {} (file {} -> {}, {} bytes)",
                         hash,
                         source_file_id,
                         target_id,
-                        size
+                        next_file.length
                     );
+                    break;
                 }
-                Ok(()) => {
-                    tracing::debug!(
-                        "Next-episode prefetch cancelled for {} (file {} -> {})",
-                        hash,
-                        source_file_id,
-                        target_id
-                    );
+
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if target_budget.load(Ordering::Acquire) != cur_budget {
+                    continue;
                 }
-                Err(_) => {
-                    tracing::debug!(
-                        "Next-episode prefetch timed out for {} (file {} -> {})",
-                        hash,
-                        source_file_id,
-                        target_id
-                    );
+                tokio::select! {
+                    _ = child_cancel.cancelled() => break,
+                    _ = &mut notified => continue,
                 }
+            }
+
+            if child_cancel.is_cancelled() {
+                tracing::debug!(
+                    "Next-episode rolling prefetch cancelled for {} (file {} -> {})",
+                    hash,
+                    source_file_id,
+                    target_id
+                );
             }
         });
     }

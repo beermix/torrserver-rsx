@@ -180,6 +180,8 @@ impl ReaderShared {
 
 type WaitFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
+type CloseProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
 /// Streaming torrent file reader backed by `torrstor::Cache`.
 pub struct TorrReader {
     id: u64,
@@ -187,6 +189,7 @@ pub struct TorrReader {
     shared: Arc<ReaderShared>,
     cancel: CancellationToken,
     on_close: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_close_progress: Option<CloseProgressCallback>,
     pending_wait: Option<WaitFuture>,
     closed: bool,
     /// Tracks whether `begin_io()` is currently held across a pending `poll_read`.
@@ -206,10 +209,16 @@ impl TorrReader {
             shared,
             cancel: CancellationToken::new(),
             on_close,
+            on_close_progress: None,
             pending_wait: None,
             closed: false,
             in_flight_poll: false,
         }
+    }
+
+    /// Registers a close callback receiving `(final_offset, bytes_read)` for this reader.
+    pub fn set_on_close_with_progress(&mut self, cb: CloseProgressCallback) {
+        self.on_close_progress = Some(cb);
     }
 
     pub fn file_offset(&self) -> u64 {
@@ -288,6 +297,12 @@ impl TorrReader {
             self.cache.unregister_reader(self.id);
             if let Some(cb) = self.on_close.take() {
                 cb();
+            }
+            if let Some(cb) = self.on_close_progress.take() {
+                cb(
+                    self.shared.offset.load(Ordering::Acquire),
+                    self.shared.bytes_read.load(Ordering::Relaxed),
+                );
             }
         }
     }
