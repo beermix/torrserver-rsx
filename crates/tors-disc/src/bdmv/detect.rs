@@ -4,12 +4,15 @@ use std::collections::{HashMap, HashSet};
 use crate::bdmv::clpi::{
     parse_clpi, resolve_clip_byte_range, EPEntry, M2TS_PACKET_SIZE, MAX_CLPI_FILE_SIZE,
 };
-use crate::bdmv::mpls::{parse_mpls, PlayItem, PlayList, MAX_MPLS_FILE_SIZE};
+use crate::bdmv::meta::BdmvMeta;
+use crate::bdmv::mpls::{parse_mpls, PlayItem, PlayList, VideoInfo, MAX_MPLS_FILE_SIZE};
 use crate::error::DiscError;
 use crate::fs::DiscFs;
+use crate::naming::{
+    disambiguate_names, format_virtual_filename, resolve_title_and_lang, PlaylistRole,
+};
 use crate::types::{
-    format_duration, normalize_path, ByteExtent, ClipSegment, StreamMode, VirtualEntry,
-    ID_DISC_STRIDE,
+    normalize_path, ByteExtent, ClipSegment, StreamMode, VirtualEntry, ID_DISC_STRIDE,
 };
 
 /// Prevents 33-bit PCR/DTS underflow on segment 0 when Blu-ray clips contain
@@ -28,6 +31,20 @@ struct ParsedCandidate {
     is_play_all: bool,
 }
 
+struct ResolvedBdmv {
+    mpls_num: i32,
+    mpls_name: String,
+    duration_sec: f64,
+    out_len: u64,
+    bitrate_mbps: f64,
+    mode: StreamMode,
+    ext: &'static str,
+    segs: Vec<ClipSegment>,
+    video_info: Option<VideoInfo>,
+    audio_langs: Vec<String>,
+    clip_ticks: HashMap<String, u64>,
+}
+
 /// Discovers, parses, deduplicates, and clusters Blu-ray playlists exposed through `fs`.
 /// Returns `(virtual_entries, screen_pass_detected)`.
 pub async fn detect_bdmv<F>(
@@ -35,6 +52,22 @@ pub async fn detect_bdmv<F>(
     disc_idx: i32,
     id_base: i32,
     disc_label: &str,
+    is_direct_eligible: F,
+) -> Result<(Vec<VirtualEntry>, bool), DiscError>
+where
+    F: Fn(&ByteExtent) -> bool,
+{
+    detect_bdmv_with_title(fs, disc_idx, id_base, disc_label, disc_label, is_direct_eligible).await
+}
+
+/// Like `detect_bdmv`, allowing a separate `title_source` (e.g. an `.iso` filename)
+/// for human-readable fallback naming without altering the virtual directory prefix.
+pub async fn detect_bdmv_with_title<F>(
+    fs: &dyn DiscFs,
+    disc_idx: i32,
+    id_base: i32,
+    disc_label: &str,
+    title_source: &str,
     is_direct_eligible: F,
 ) -> Result<(Vec<VirtualEntry>, bool), DiscError>
 where
@@ -212,8 +245,9 @@ where
     }
 
     // Cache parsed CLPI EP_maps across candidates (cuts share clips).
+    // Pass 1: resolve segments, byte lengths, and bitrate for every selected candidate.
     let mut clpi_cache: HashMap<String, Vec<EPEntry>> = HashMap::new();
-    let mut entries = Vec::with_capacity(selected_indices.len());
+    let mut resolved: Vec<ResolvedBdmv> = Vec::with_capacity(selected_indices.len());
 
     let prefix_owned = normalize_path(disc_label);
     let prefix = prefix_owned.trim_matches('/');
@@ -224,6 +258,7 @@ where
         let mut cum_dur_90k: i64 = 0;
         let mut base_timeline_90k: i64 = 0;
         let mut total_ts_bytes: u64 = 0;
+        let mut clip_ticks: HashMap<String, u64> = HashMap::new();
         let mut valid = true;
 
         for (idx, pi) in c.pl.play_items.iter().enumerate() {
@@ -260,6 +295,9 @@ where
                 base_timeline_90k = ((pi.in_time_45k as i64) * 2).max(BASE_TIMELINE_MIN_90K);
             }
 
+            let ticks = pi.duration_ticks();
+            *clip_ticks.entry(clip_key).or_insert(0) += ticks;
+
             segs.push(ClipSegment {
                 extents: exts,
                 clip_start_byte: sb,
@@ -269,7 +307,7 @@ where
                 conn_condition: pi.conn_condition,
                 timeline_start_90k: base_timeline_90k + cum_dur_90k,
             });
-            cum_dur_90k += (pi.duration_ticks() as i64) * 2;
+            cum_dur_90k += (ticks as i64) * 2;
             total_ts_bytes += (bl / M2TS_PACKET_SIZE) * 188;
         }
 
@@ -291,37 +329,318 @@ where
             }
         }
 
-        let tag = if screen_pass {
-            "[BDMV][ScreenPass]"
+        let bitrate_mbps = if c.pl.duration_sec > 0.0 && c.pl.duration_sec.is_finite() {
+            (out_len as f64 * 8.0) / (c.pl.duration_sec * 1_000_000.0)
         } else {
-            "[BDMV]"
+            0.0
         };
-        let base_name = format!(
-            "{tag} {:05} ({}){ext}",
-            c.mpls_num,
-            format_duration(c.pl.duration_sec)
-        );
+
+        resolved.push(ResolvedBdmv {
+            mpls_num: c.mpls_num,
+            mpls_name: c.mpls_name.clone(),
+            duration_sec: c.pl.duration_sec,
+            out_len,
+            bitrate_mbps,
+            mode,
+            ext,
+            segs,
+            video_info: c.pl.video_info.clone(),
+            audio_langs: c.pl.audio_langs.clone(),
+            clip_ticks,
+        });
+    }
+
+    if resolved.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    // Read disc metadata (zero network I/O when BDMV/META/DL is absent).
+    let meta = BdmvMeta::read_from_fs(fs).await;
+
+    // Collect audio languages across all resolved playlists for language selection.
+    let mut all_audio_langs: Vec<String> = Vec::new();
+    for r in &resolved {
+        for l in &r.audio_langs {
+            if !all_audio_langs.iter().any(|x| x == l) {
+                all_audio_langs.push(l.clone());
+            }
+        }
+    }
+    let (disc_title, label_lang) = resolve_title_and_lang(
+        &meta.titles_by_lang,
+        &meta.available_langs,
+        &all_audio_langs,
+        title_source,
+    );
+
+    // Pass 2: classify roles (Bonus / ScreenPass / Series episodes / Seamless branching cuts).
+    let (ordered_roles, is_screen_pass_flags) = classify_bdmv_roles(&resolved, screen_pass);
+
+    let mut base_names: Vec<String> = Vec::with_capacity(ordered_roles.len());
+    for &(idx, role) in &ordered_roles {
+        let r = &resolved[idx];
+        let vspec = r.video_info.as_ref().and_then(|v| v.format_spec());
+        base_names.push(format_virtual_filename(
+            disc_title.as_deref(),
+            role,
+            r.mpls_num,
+            vspec.as_deref(),
+            r.duration_sec,
+            label_lang,
+            r.ext,
+        ));
+    }
+    disambiguate_names(&mut base_names, &is_screen_pass_flags);
+
+    let mut entries = Vec::with_capacity(ordered_roles.len());
+    for ((idx, _role), base_name) in ordered_roles.into_iter().zip(base_names) {
+        let r = &resolved[idx];
         let v_path = if prefix.is_empty() {
-            base_name
+            base_name.clone()
         } else {
             format!("{prefix}/{base_name}")
         };
+        let hint = match base_name.rfind('.') {
+            Some(dot) if dot > 0 => base_name[..dot].to_string(),
+            _ => base_name.clone(),
+        };
 
         entries.push(VirtualEntry {
-            id: id_base + disc_idx * ID_DISC_STRIDE + c.mpls_num,
+            id: id_base + disc_idx * ID_DISC_STRIDE + r.mpls_num,
             path: v_path,
-            length: out_len as i64,
-            duration_ms: (c.pl.duration_sec * 1000.0).round().max(0.0) as u64,
-            duration_sec: c.pl.duration_sec,
-            mode,
-            source_ref: c.mpls_name.clone(),
-            title_hint: Some(format!("MPLS {:05}", c.mpls_num)),
+            length: r.out_len as i64,
+            duration_ms: (r.duration_sec * 1000.0).round().max(0.0) as u64,
+            duration_sec: r.duration_sec,
+            mode: r.mode,
+            source_ref: r.mpls_name.clone(),
+            title_hint: Some(hint),
             screen_pass,
-            segs,
+            segs: r.segs.clone(),
         });
     }
 
     Ok((entries, screen_pass))
+}
+
+/// Computes weighted duration overlap between two playlists:
+/// `shared_ticks / max(total_a, total_b)`.
+/// Resilient against short shared studio logos on episodic TV discs.
+fn clip_duration_overlap(a: &HashMap<String, u64>, b: &HashMap<String, u64>) -> f64 {
+    let total_a: u64 = a.values().sum();
+    let total_b: u64 = b.values().sum();
+    let denom = total_a.max(total_b);
+    if denom == 0 {
+        return 0.0;
+    }
+    let mut shared: u64 = 0;
+    for (clip, &ta) in a {
+        if let Some(&tb) = b.get(clip) {
+            shared += ta.min(tb);
+        }
+    }
+    (shared as f64) / (denom as f64)
+}
+
+/// Classifies playlists into main features, extended/theatrical/alternate cuts,
+/// episodic series, bonus extras, or ScreenPass entries, returning `(idx, role)`
+/// in display order plus a parallel mask indicating ScreenPass items (which already
+/// carry `#mpls_num` disambiguators).
+fn classify_bdmv_roles(
+    resolved: &[ResolvedBdmv],
+    screen_pass: bool,
+) -> (Vec<(usize, PlaylistRole)>, Vec<bool>) {
+    let n = resolved.len();
+    if screen_pass {
+        let out = (0..n).map(|i| (i, PlaylistRole::ScreenPass)).collect();
+        return (out, vec![true; n]);
+    }
+    if n == 1 {
+        return (vec![(0, PlaylistRole::MainFeature)], vec![false]);
+    }
+
+    let max_bitrate = resolved
+        .iter()
+        .map(|r| r.bitrate_mbps)
+        .fold(0.0f64, f64::max);
+    let max_height = resolved
+        .iter()
+        .map(|r| r.video_info.as_ref().map_or(0, |v| v.height))
+        .max()
+        .unwrap_or(0);
+
+    // Anchor index guaranteed never to be marked as Bonus.
+    let anchor_idx = (0..n)
+        .max_by(|&a, &b| {
+            let ha = resolved[a].video_info.as_ref().map_or(0, |v| v.height);
+            let hb = resolved[b].video_info.as_ref().map_or(0, |v| v.height);
+            ha.cmp(&hb)
+                .then_with(|| {
+                    resolved[a]
+                        .bitrate_mbps
+                        .partial_cmp(&resolved[b].bitrate_mbps)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| {
+                    resolved[a]
+                        .duration_sec
+                        .partial_cmp(&resolved[b].duration_sec)
+                        .unwrap_or(Ordering::Equal)
+                })
+        })
+        .unwrap_or(0);
+
+    let mut main_indices: Vec<usize> = Vec::new();
+    let mut bonus_indices: Vec<usize> = Vec::new();
+
+    for (i, r) in resolved.iter().enumerate() {
+        if i == anchor_idx {
+            main_indices.push(i);
+            continue;
+        }
+        let h = r.video_info.as_ref().map_or(0, |v| v.height);
+        let low_bitrate =
+            max_bitrate >= 8.0 && r.bitrate_mbps > 0.0 && r.bitrate_mbps < max_bitrate * 0.30;
+        let low_res = max_height >= 1080
+            && h > 0
+            && h < max_height
+            && (r.bitrate_mbps < max_bitrate * 0.60 || h <= 576);
+        if low_bitrate || low_res {
+            bonus_indices.push(i);
+        } else {
+            main_indices.push(i);
+        }
+    }
+
+    let mut out: Vec<(usize, PlaylistRole)> = Vec::with_capacity(n);
+
+    if main_indices.len() == 1 {
+        out.push((main_indices[0], PlaylistRole::MainFeature));
+    } else {
+        let mut max_overlap = 0.0f64;
+        for a in 0..main_indices.len() {
+            for b in (a + 1)..main_indices.len() {
+                let ov = clip_duration_overlap(
+                    &resolved[main_indices[a]].clip_ticks,
+                    &resolved[main_indices[b]].clip_ticks,
+                );
+                if ov > max_overlap {
+                    max_overlap = ov;
+                }
+            }
+        }
+
+        if max_overlap < 0.25 {
+            // Disjoint playlists -> TV series episodes ordered by MPLS number.
+            main_indices.sort_by_key(|&i| resolved[i].mpls_num);
+            for (ep_i, &idx) in main_indices.iter().enumerate() {
+                out.push((idx, PlaylistRole::Episode(ep_i + 1)));
+            }
+        } else {
+            // Seamless branching cuts sharing clips with the longest main playlist.
+            let longest_idx = *main_indices
+                .iter()
+                .max_by(|&&a, &&b| {
+                    resolved[a]
+                        .duration_sec
+                        .partial_cmp(&resolved[b].duration_sec)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .unwrap();
+
+            let mut cuts: Vec<usize> = Vec::new();
+            let mut disjoint_alt: Vec<usize> = Vec::new();
+            let longest_dur = resolved[longest_idx].duration_sec;
+            let longest_codec = resolved[longest_idx]
+                .video_info
+                .as_ref()
+                .map(|v| v.codec)
+                .unwrap_or("");
+            for &idx in &main_indices {
+                if idx == longest_idx
+                    || clip_duration_overlap(
+                        &resolved[idx].clip_ticks,
+                        &resolved[longest_idx].clip_ticks,
+                    ) >= 0.25
+                {
+                    cuts.push(idx);
+                } else {
+                    let codec = resolved[idx]
+                        .video_info
+                        .as_ref()
+                        .map(|v| v.codec)
+                        .unwrap_or("");
+                    let same_codec =
+                        longest_codec.is_empty() || codec.is_empty() || codec == longest_codec;
+                    if same_codec
+                        && longest_dur > 0.0
+                        && resolved[idx].duration_sec >= longest_dur * 0.85
+                    {
+                        disjoint_alt.push(idx);
+                    } else {
+                        bonus_indices.push(idx);
+                    }
+                }
+            }
+
+            cuts.sort_by(|&a, &b| {
+                resolved[b]
+                    .duration_sec
+                    .partial_cmp(&resolved[a].duration_sec)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| resolved[a].mpls_num.cmp(&resolved[b].mpls_num))
+            });
+
+            if cuts.len() == 1 {
+                out.push((cuts[0], PlaylistRole::MainFeature));
+            } else if cuts.len() == 2 {
+                let diff = (resolved[cuts[0]].duration_sec - resolved[cuts[1]].duration_sec).abs();
+                if diff >= 60.0 {
+                    out.push((cuts[0], PlaylistRole::ExtendedCut));
+                    out.push((cuts[1], PlaylistRole::TheatricalCut));
+                } else {
+                    out.push((cuts[0], PlaylistRole::MainFeature));
+                    out.push((cuts[1], PlaylistRole::AlternateCut));
+                }
+            } else {
+                let max_d = resolved[cuts[0]].duration_sec;
+                let last_idx = cuts.len() - 1;
+                for (pos, &idx) in cuts.iter().enumerate() {
+                    let role = if pos == 0 {
+                        PlaylistRole::ExtendedCut
+                    } else if pos == last_idx && (max_d - resolved[idx].duration_sec) >= 60.0 {
+                        PlaylistRole::TheatricalCut
+                    } else {
+                        PlaylistRole::AlternateCut
+                    };
+                    out.push((idx, role));
+                }
+            }
+
+            disjoint_alt.sort_by(|&a, &b| {
+                resolved[b]
+                    .duration_sec
+                    .partial_cmp(&resolved[a].duration_sec)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| resolved[a].mpls_num.cmp(&resolved[b].mpls_num))
+            });
+            for idx in disjoint_alt {
+                out.push((idx, PlaylistRole::AlternateCut));
+            }
+        }
+    }
+
+    bonus_indices.sort_by(|&a, &b| {
+        resolved[b]
+            .duration_sec
+            .partial_cmp(&resolved[a].duration_sec)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| resolved[a].mpls_num.cmp(&resolved[b].mpls_num))
+    });
+    for idx in bonus_indices {
+        out.push((idx, PlaylistRole::Bonus));
+    }
+
+    (out, vec![false; n])
 }
 
 fn parse_mpls_num(name: &str) -> i32 {

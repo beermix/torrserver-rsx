@@ -3,6 +3,29 @@ use crate::error::DiscError;
 pub const MAX_MPLS_FILE_SIZE: u64 = 2 * 1024 * 1024; // 2 MiB safety cap
 pub const MAX_PLAY_ITEMS: usize = 500;
 
+/// Primary video stream metadata extracted from a Blu-ray `STN_table`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInfo {
+    /// Video codec label, e.g. `"HEVC"`, `"AVC"`, `"VC-1"`, `"MPEG-2"`, `"MPEG-1"`, or `""`.
+    pub codec: &'static str,
+    /// Video resolution label, e.g. `"2160p"`, `"1080p"`, `"1080i"`, `"720p"`, `"576i"`, `"480i"`, or `""`.
+    pub resolution: &'static str,
+    /// Vertical pixel height (`2160`, `1080`, `720`, `576`, `480`, or `0` if unknown).
+    pub height: u16,
+}
+
+impl VideoInfo {
+    /// Formats a compact parameter string such as `"2160p HEVC"`, `"1080p"`, or `"HEVC"`.
+    pub fn format_spec(&self) -> Option<String> {
+        match (!self.resolution.is_empty(), !self.codec.is_empty()) {
+            (true, true) => Some(format!("{} {}", self.resolution, self.codec)),
+            (true, false) => Some(self.resolution.to_string()),
+            (false, true) => Some(self.codec.to_string()),
+            (false, false) => None,
+        }
+    }
+}
+
 /// A single clip reference in a Blu-ray MPLS PlayList (Angle 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayItem {
@@ -22,6 +45,10 @@ pub struct PlayItem {
     pub num_prim_video: u8,
     pub num_prim_audio: u8,
     pub num_pg: u8,
+    /// Primary video stream format/codec extracted from `STN_table` (when present).
+    pub video_info: Option<VideoInfo>,
+    /// Deduplicated lowercase ISO-639-2 audio languages extracted from `STN_table`.
+    pub audio_langs: Vec<String>,
 }
 
 impl PlayItem {
@@ -44,6 +71,10 @@ pub struct PlayList {
     pub duration_sec: f64,
     pub audio_count: usize,
     pub pg_count: usize,
+    /// Primary video stream info (taken from the longest `PlayItem` that exposes one).
+    pub video_info: Option<VideoInfo>,
+    /// Deduplicated audio languages across all `PlayItem`s, prioritized by longest item.
+    pub audio_langs: Vec<String>,
 }
 
 fn read_be_u16(data: &[u8], off: usize) -> Option<u16> {
@@ -180,6 +211,8 @@ pub fn parse_mpls(data: &[u8]) -> Result<PlayList, DiscError> {
         let mut num_video: u8 = 0;
         let mut num_audio: u8 = 0;
         let mut num_pg: u8 = 0;
+        let mut video_info: Option<VideoInfo> = None;
+        let mut audio_langs: Vec<String> = Vec::new();
         // Optional STN_table: +0..1 len, +2..3 reserved, +4 numPrimVideo, +5 numPrimAudio, +6 numPG.
         if off.checked_add(7).is_some_and(|e| e <= next_off) {
             let stn_len = read_be_u16(data, off).unwrap() as usize;
@@ -192,6 +225,15 @@ pub fn parse_mpls(data: &[u8]) -> Result<PlayList, DiscError> {
                 num_video = data[off + 4];
                 num_audio = data[off + 5];
                 num_pg = data[off + 6];
+
+                // Full STN_table entries start after:
+                // 2B length + 2B reserved + 8B stream counts + 4B reserved = 16B.
+                let stn_end = off + 2 + stn_len;
+                if stn_len >= 14 && off.checked_add(16).is_some_and(|p| p <= stn_end) {
+                    let (vi, langs) = parse_stn_entries(&data[off + 16..stn_end], num_video, num_audio);
+                    video_info = vi;
+                    audio_langs = langs;
+                }
             }
         }
 
@@ -207,6 +249,8 @@ pub fn parse_mpls(data: &[u8]) -> Result<PlayList, DiscError> {
             num_prim_video: num_video,
             num_prim_audio: num_audio,
             num_pg,
+            video_info,
+            audio_langs,
         };
         total_ticks = total_ticks.saturating_add(pi.duration_ticks());
         max_audio = max_audio.max(num_audio as usize);
@@ -236,6 +280,22 @@ pub fn parse_mpls(data: &[u8]) -> Result<PlayList, DiscError> {
         }
     }
 
+    // Pick playlist-level video_info from the longest PlayItem with video metadata,
+    // and union audio languages starting with the longest PlayItem.
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[b].duration_ticks().cmp(&items[a].duration_ticks()));
+    let video_info = order
+        .iter()
+        .find_map(|&idx| items[idx].video_info.clone());
+    let mut audio_langs: Vec<String> = Vec::new();
+    for idx in order {
+        for lang in &items[idx].audio_langs {
+            if !audio_langs.iter().any(|l| l == lang) {
+                audio_langs.push(lang.clone());
+            }
+        }
+    }
+
     Ok(PlayList {
         version: ver.to_string(),
         play_items: items,
@@ -243,5 +303,92 @@ pub fn parse_mpls(data: &[u8]) -> Result<PlayList, DiscError> {
         duration_sec: (total_ticks as f64) / 45_000.0,
         audio_count: max_audio,
         pg_count: max_pg,
+        video_info,
+        audio_langs,
     })
+}
+
+/// Parses primary video and primary audio stream attribute records from a full
+/// Blu-ray `STN_table` body (starting immediately after the 4-byte reserved field).
+///
+/// Any truncated or malformed entry stops parsing gracefully without failing the MPLS.
+fn parse_stn_entries(
+    body: &[u8],
+    num_video: u8,
+    num_audio: u8,
+) -> (Option<VideoInfo>, Vec<String>) {
+    let mut pos = 0usize;
+    let mut video_info: Option<VideoInfo> = None;
+    let mut audio_langs: Vec<String> = Vec::new();
+
+    for _ in 0..num_video {
+        let Some(attr) = read_stn_stream_attr(body, &mut pos) else {
+            return (video_info, audio_langs);
+        };
+        if video_info.is_none() && attr.len() >= 2 {
+            let coding = match attr[0] {
+                0x24 => "HEVC",
+                0x1B => "AVC",
+                0xEA => "VC-1",
+                0x02 => "MPEG-2",
+                0x01 => "MPEG-1",
+                _ => "",
+            };
+            let (resolution, height) = match (attr[1] >> 4) & 0x0F {
+                8 => ("2160p", 2160),
+                6 => ("1080p", 1080),
+                4 => ("1080i", 1080),
+                5 => ("720p", 720),
+                7 => ("576p", 576),
+                2 => ("576i", 576),
+                3 => ("480p", 480),
+                1 => ("480i", 480),
+                _ => ("", 0),
+            };
+            if !coding.is_empty() || !resolution.is_empty() {
+                video_info = Some(VideoInfo {
+                    codec: coding,
+                    resolution,
+                    height,
+                });
+            }
+        }
+    }
+
+    for _ in 0..num_audio {
+        let Some(attr) = read_stn_stream_attr(body, &mut pos) else {
+            break;
+        };
+        if attr.len() >= 5 {
+            let lang_bytes = &attr[2..5];
+            if lang_bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+                let lang = std::str::from_utf8(lang_bytes)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(lang.as_str(), "und" | "zxx" | "mis" | "")
+                    && !audio_langs.iter().any(|l| l == &lang)
+                {
+                    audio_langs.push(lang);
+                }
+            }
+        }
+    }
+
+    (video_info, audio_langs)
+}
+
+fn read_stn_stream_attr<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let entry_len = *body.get(*pos)? as usize;
+    let after_entry = pos.checked_add(1)?.checked_add(entry_len)?;
+    if after_entry >= body.len() {
+        return None;
+    }
+    let attr_len = body[after_entry] as usize;
+    let attr_start = after_entry.checked_add(1)?;
+    let attr_end = attr_start.checked_add(attr_len)?;
+    if attr_end > body.len() {
+        return None;
+    }
+    *pos = attr_end;
+    Some(&body[attr_start..attr_end])
 }

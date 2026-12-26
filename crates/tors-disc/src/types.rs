@@ -6,7 +6,7 @@ use crate::error::DiscError;
 
 /// Bumped whenever the serialized `DiscPlan` layout or semantics change so stale
 /// entries in `DiscCache` are automatically ignored.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Non-colliding virtual file ID ranges (supports up to 100 discs per torrent).
 pub const ID_BASE_BDMV: i32 = 10_000_000;

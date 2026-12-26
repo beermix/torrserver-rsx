@@ -3069,6 +3069,7 @@ dependencies = [
  "async-trait",
  "encoding_rs",
  "parking_lot 0.13.0",
+ "quick-xml",
  "serde",
  "serde_json",
  "thiserror",

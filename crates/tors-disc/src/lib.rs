@@ -8,6 +8,7 @@ pub mod error;
 pub mod extent_reader;
 pub mod fs;
 pub mod iso;
+pub mod naming;
 pub mod resolver;
 pub mod torrent_fs;
 pub mod ts_rebaser;

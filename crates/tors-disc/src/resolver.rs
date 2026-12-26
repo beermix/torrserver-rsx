@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::bdmv::detect_bdmv;
-use crate::dvd::detect_dvd;
+use crate::bdmv::detect_bdmv_with_title;
+use crate::dvd::detect_dvd_with_title;
 use crate::error::DiscError;
 use crate::extent_reader::ExtentSliceReader;
 use crate::fs::{FileOpener, ReaderMetrics, VirtualStreamReader, DEFAULT_STREAM_READAHEAD};
@@ -53,7 +53,7 @@ pub async fn resolve_torrent(
         let fs = TorrentDirFs::new(Arc::clone(&src), root);
         let label = disc_label_from_root(root);
         let Ok((found, sp)) =
-            detect_bdmv(&fs, idx as i32, ID_BASE_BDMV, &label, direct_ok).await
+            detect_bdmv_with_title(&fs, idx as i32, ID_BASE_BDMV, &label, &label, direct_ok).await
         else {
             continue;
         };
@@ -76,7 +76,9 @@ pub async fn resolve_torrent(
     for (idx, root) in roots.dvd_roots.iter().enumerate() {
         let fs = TorrentDirFs::new(Arc::clone(&src), root);
         let label = disc_label_from_root(root);
-        let Ok(found) = detect_dvd(&fs, idx as i32, ID_BASE_DVD, &label).await else {
+        let Ok(found) =
+            detect_dvd_with_title(&fs, idx as i32, ID_BASE_DVD, &label, &label).await
+        else {
             continue;
         };
         if found.is_empty() {
@@ -95,6 +97,7 @@ pub async fn resolve_torrent(
     for (iso_idx, iso_file) in roots.iso_files.iter().enumerate() {
         let iso_size = iso_file.length.max(0) as u64;
         let label = iso_label_from_path(&iso_file.path, multi_iso);
+        let title_source = iso_title_source_from_path(&iso_file.path);
         let Ok(iso_fs) =
             IsoFs::open(Arc::clone(&src), iso_file.path.clone(), iso_size, &label).await
         else {
@@ -102,8 +105,15 @@ pub async fn resolve_torrent(
         };
 
         // Try BDMV inside ISO first (ISO clips are never Direct since they live inside .iso).
-        if let Ok((found, sp)) =
-            detect_bdmv(&iso_fs, iso_idx as i32, ID_BASE_ISO, &label, |_| false).await
+        if let Ok((found, sp)) = detect_bdmv_with_title(
+            &iso_fs,
+            iso_idx as i32,
+            ID_BASE_ISO,
+            &label,
+            &title_source,
+            |_| false,
+        )
+        .await
         {
             if !found.is_empty() {
                 if kind.is_none() {
@@ -119,7 +129,15 @@ pub async fn resolve_torrent(
         }
 
         // Try DVD VIDEO_TS inside ISO.
-        if let Ok(found) = detect_dvd(&iso_fs, iso_idx as i32, ID_BASE_ISO, &label).await {
+        if let Ok(found) = detect_dvd_with_title(
+            &iso_fs,
+            iso_idx as i32,
+            ID_BASE_ISO,
+            &label,
+            &title_source,
+        )
+        .await
+        {
             if !found.is_empty() {
                 if kind.is_none() {
                     kind = Some(DiscKind::DvdIso);
@@ -243,5 +261,16 @@ fn iso_label_from_path(iso_path: &str, multi_iso: bool) -> String {
     match trimmed.rsplit_once('/') {
         Some((parent, _)) => parent.to_string(),
         None => String::new(),
+    }
+}
+
+fn iso_title_source_from_path(iso_path: &str) -> String {
+    let norm = normalize_path(iso_path);
+    let trimmed = norm.trim_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".iso") && trimmed.len() > 4 {
+        trimmed[..trimmed.len() - 4].to_string()
+    } else {
+        trimmed.to_string()
     }
 }

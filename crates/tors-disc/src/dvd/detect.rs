@@ -1,13 +1,17 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::dvd::ifo::{
-    parse_vts_ifo, CellRange, Pgc, DVD_SECTOR_SIZE, MAX_IFO_FILE_SIZE,
+    parse_vts_ifo, parse_vts_media_info, CellRange, Pgc, VtsMediaInfo, DVD_SECTOR_SIZE,
+    MAX_IFO_FILE_SIZE,
 };
 use crate::error::DiscError;
 use crate::fs::DiscFs;
+use crate::naming::{
+    disambiguate_names, format_virtual_filename, resolve_title_and_lang, PlaylistRole,
+};
 use crate::types::{
-    format_duration, normalize_path, ByteExtent, ClipSegment, StreamMode, VirtualEntry,
-    ID_DISC_STRIDE,
+    normalize_path, ByteExtent, ClipSegment, StreamMode, VirtualEntry, ID_DISC_STRIDE,
 };
 
 struct VtsFileInfo {
@@ -20,6 +24,18 @@ struct DvdCandidate {
     vts_num: i32,
     pgc: Pgc,
     is_play_all: bool,
+    media: VtsMediaInfo,
+}
+
+struct ResolvedDvd {
+    vts_num: i32,
+    pgc_num: i32,
+    duration_sec: f64,
+    total_len: u64,
+    bitrate_mbps: f64,
+    segs: Vec<ClipSegment>,
+    cells: Vec<CellRange>,
+    media: VtsMediaInfo,
 }
 
 /// Parses `VTS_XX_Y.VOB` (where `XX` is `01..=99` and `Y` is `1..=9`).
@@ -61,6 +77,18 @@ pub async fn detect_dvd(
     disc_idx: i32,
     id_base: i32,
     disc_label: &str,
+) -> Result<Vec<VirtualEntry>, DiscError> {
+    detect_dvd_with_title(fs, disc_idx, id_base, disc_label, disc_label).await
+}
+
+/// Like `detect_dvd`, allowing a separate `title_source` (e.g. an `.iso` filename)
+/// for human-readable fallback naming without altering the virtual directory prefix.
+pub async fn detect_dvd_with_title(
+    fs: &dyn DiscFs,
+    disc_idx: i32,
+    id_base: i32,
+    disc_label: &str,
+    title_source: &str,
 ) -> Result<Vec<VirtualEntry>, DiscError> {
     let names = fs.list_dir("VIDEO_TS").await?;
 
@@ -127,6 +155,7 @@ pub async fn detect_dvd(
         let Ok(pgcs) = parse_vts_ifo(&raw_ifo) else {
             continue;
         };
+        let media = parse_vts_media_info(&raw_ifo);
         let max_sec = (total / DVD_SECTOR_SIZE) as u32;
         if max_sec == 0 {
             continue;
@@ -154,6 +183,7 @@ pub async fn detect_dvd(
                 vts_num: num,
                 pgc,
                 is_play_all: false,
+                media: media.clone(),
             };
             match dedup.get(&key) {
                 Some(prev) if pgc_num >= prev.pgc.number => {}
@@ -196,12 +226,27 @@ pub async fn detect_dvd(
                 timeline_start_90k: 0,
             })
             .collect();
-        let base_name = format!("[DVD] VTS_{best_num:02}.vob");
+        let empty_meta = HashMap::new();
+        let (disc_title, label_lang) =
+            resolve_title_and_lang(&empty_meta, &[], &[], title_source);
+        let base_name = format_virtual_filename(
+            disc_title.as_deref(),
+            PlaylistRole::MainFeature,
+            best_num,
+            Some("DVD"),
+            0.0,
+            label_lang,
+            ".vob",
+        );
         let v_path = if prefix.is_empty() {
-            base_name
+            base_name.clone()
         } else {
             format!("{prefix}/{base_name}")
         };
+        let hint = base_name
+            .rfind('.')
+            .filter(|&d| d > 0)
+            .map_or_else(|| base_name.clone(), |d| base_name[..d].to_string());
         return Ok(vec![VirtualEntry {
             id: id_base + disc_idx * ID_DISC_STRIDE + best_num * 100 + 1,
             path: v_path,
@@ -210,7 +255,7 @@ pub async fn detect_dvd(
             duration_sec: 0.0,
             mode: StreamMode::RawConcat,
             source_ref: format!("VTS_{best_num:02}"),
-            title_hint: Some(format!("VTS_{best_num:02}")),
+            title_hint: Some(hint),
             screen_pass: false,
             segs,
         }]);
@@ -248,38 +293,218 @@ pub async fn detect_dvd(
             .then_with(|| a.pgc.number.cmp(&b.pgc.number))
     });
 
-    let mut entries = Vec::with_capacity(selected.len());
+    let mut resolved: Vec<ResolvedDvd> = Vec::with_capacity(selected.len());
     for c in selected {
         let (segs, total_len) = map_cells_to_segments(&vts_map[&c.vts_num], &c.pgc.cells);
         if segs.is_empty() || total_len == 0 {
             continue;
         }
-        let base_name = format!(
-            "[DVD] Title {:02}_{:02} ({}).vob",
-            c.vts_num,
-            c.pgc.number,
-            format_duration(c.pgc.duration_sec)
-        );
+        let bitrate_mbps = if c.pgc.duration_sec > 0.0 && c.pgc.duration_sec.is_finite() {
+            (total_len as f64 * 8.0) / (c.pgc.duration_sec * 1_000_000.0)
+        } else {
+            0.0
+        };
+        resolved.push(ResolvedDvd {
+            vts_num: c.vts_num,
+            pgc_num: c.pgc.number,
+            duration_sec: c.pgc.duration_sec,
+            total_len,
+            bitrate_mbps,
+            segs,
+            cells: c.pgc.cells.clone(),
+            media: c.media.clone(),
+        });
+    }
+    if resolved.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut all_audio_langs: Vec<String> = Vec::new();
+    for r in &resolved {
+        for l in &r.media.audio_langs {
+            if !all_audio_langs.iter().any(|x| x == l) {
+                all_audio_langs.push(l.clone());
+            }
+        }
+    }
+    let empty_meta = HashMap::new();
+    let (disc_title, label_lang) =
+        resolve_title_and_lang(&empty_meta, &[], &all_audio_langs, title_source);
+
+    let ordered_roles = classify_dvd_roles(&resolved);
+    let mut base_names: Vec<String> = Vec::with_capacity(ordered_roles.len());
+    for &(idx, role) in &ordered_roles {
+        let r = &resolved[idx];
+        let vspec = r.media.video_spec.as_deref().or(Some("DVD"));
+        base_names.push(format_virtual_filename(
+            disc_title.as_deref(),
+            role,
+            r.vts_num * 100 + r.pgc_num,
+            vspec,
+            r.duration_sec,
+            label_lang,
+            ".vob",
+        ));
+    }
+    let skip_mask = vec![false; base_names.len()];
+    disambiguate_names(&mut base_names, &skip_mask);
+
+    let mut entries = Vec::with_capacity(ordered_roles.len());
+    for ((idx, _role), base_name) in ordered_roles.into_iter().zip(base_names) {
+        let r = &resolved[idx];
         let v_path = if prefix.is_empty() {
-            base_name
+            base_name.clone()
         } else {
             format!("{prefix}/{base_name}")
         };
+        let hint = base_name
+            .rfind('.')
+            .filter(|&d| d > 0)
+            .map_or_else(|| base_name.clone(), |d| base_name[..d].to_string());
         entries.push(VirtualEntry {
-            id: id_base + disc_idx * ID_DISC_STRIDE + c.vts_num * 100 + c.pgc.number,
+            id: id_base + disc_idx * ID_DISC_STRIDE + r.vts_num * 100 + r.pgc_num,
             path: v_path,
-            length: total_len as i64,
-            duration_ms: (c.pgc.duration_sec * 1000.0).round().max(0.0) as u64,
-            duration_sec: c.pgc.duration_sec,
+            length: r.total_len as i64,
+            duration_ms: (r.duration_sec * 1000.0).round().max(0.0) as u64,
+            duration_sec: r.duration_sec,
             mode: StreamMode::RawConcat,
-            source_ref: format!("VTS_{:02}/PGC_{}", c.vts_num, c.pgc.number),
-            title_hint: Some(format!("Title {:02}_{:02}", c.vts_num, c.pgc.number)),
+            source_ref: format!("VTS_{:02}/PGC_{}", r.vts_num, r.pgc_num),
+            title_hint: Some(hint),
             screen_pass: false,
-            segs,
+            segs: r.segs.clone(),
         });
     }
 
     Ok(entries)
+}
+
+fn classify_dvd_roles(resolved: &[ResolvedDvd]) -> Vec<(usize, PlaylistRole)> {
+    let n = resolved.len();
+    if n == 1 {
+        return vec![(0, PlaylistRole::MainFeature)];
+    }
+
+    let max_bitrate = resolved
+        .iter()
+        .map(|r| r.bitrate_mbps)
+        .fold(0.0f64, f64::max);
+    let max_dur = resolved
+        .iter()
+        .map(|r| r.duration_sec)
+        .fold(0.0f64, f64::max);
+
+    let anchor_idx = (0..n)
+        .max_by(|&a, &b| {
+            resolved[a]
+                .duration_sec
+                .partial_cmp(&resolved[b].duration_sec)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    resolved[a]
+                        .bitrate_mbps
+                        .partial_cmp(&resolved[b].bitrate_mbps)
+                        .unwrap_or(Ordering::Equal)
+                })
+        })
+        .unwrap_or(0);
+
+    let mut main_indices = Vec::new();
+    let mut bonus_indices = Vec::new();
+    for (i, r) in resolved.iter().enumerate() {
+        if i == anchor_idx {
+            main_indices.push(i);
+            continue;
+        }
+        let low_bitrate =
+            max_bitrate >= 2.5 && r.bitrate_mbps > 0.0 && r.bitrate_mbps < max_bitrate * 0.35;
+        let much_shorter =
+            max_dur >= 45.0 * 60.0 && r.duration_sec > 0.0 && r.duration_sec < max_dur * 0.55;
+        if low_bitrate || much_shorter {
+            bonus_indices.push(i);
+        } else {
+            main_indices.push(i);
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    if main_indices.len() == 1 {
+        out.push((main_indices[0], PlaylistRole::MainFeature));
+    } else {
+        // Check whether main PGCs share sectors inside the same VTS.
+        let mut any_overlap = false;
+        for a in 0..main_indices.len() {
+            for b in (a + 1)..main_indices.len() {
+                let ra = &resolved[main_indices[a]];
+                let rb = &resolved[main_indices[b]];
+                if ra.vts_num == rb.vts_num && cells_overlap(&ra.cells, &rb.cells) {
+                    any_overlap = true;
+                    break;
+                }
+            }
+            if any_overlap {
+                break;
+            }
+        }
+
+        if !any_overlap {
+            main_indices.sort_by_key(|&i| (resolved[i].vts_num, resolved[i].pgc_num));
+            for (ep_i, &idx) in main_indices.iter().enumerate() {
+                out.push((idx, PlaylistRole::Episode(ep_i + 1)));
+            }
+        } else {
+            main_indices.sort_by(|&a, &b| {
+                resolved[b]
+                    .duration_sec
+                    .partial_cmp(&resolved[a].duration_sec)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| {
+                        (resolved[a].vts_num, resolved[a].pgc_num)
+                            .cmp(&(resolved[b].vts_num, resolved[b].pgc_num))
+                    })
+            });
+            if main_indices.len() == 2 {
+                let diff =
+                    (resolved[main_indices[0]].duration_sec - resolved[main_indices[1]].duration_sec)
+                        .abs();
+                if diff >= 60.0 {
+                    out.push((main_indices[0], PlaylistRole::ExtendedCut));
+                    out.push((main_indices[1], PlaylistRole::TheatricalCut));
+                } else {
+                    out.push((main_indices[0], PlaylistRole::MainFeature));
+                    out.push((main_indices[1], PlaylistRole::AlternateCut));
+                }
+            } else {
+                let max_d = resolved[main_indices[0]].duration_sec;
+                let last_idx = main_indices.len() - 1;
+                for (pos, &idx) in main_indices.iter().enumerate() {
+                    let role = if pos == 0 {
+                        PlaylistRole::ExtendedCut
+                    } else if pos == last_idx && (max_d - resolved[idx].duration_sec) >= 60.0 {
+                        PlaylistRole::TheatricalCut
+                    } else {
+                        PlaylistRole::AlternateCut
+                    };
+                    out.push((idx, role));
+                }
+            }
+        }
+    }
+
+    bonus_indices.sort_by(|&a, &b| {
+        resolved[b]
+            .duration_sec
+            .partial_cmp(&resolved[a].duration_sec)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                (resolved[a].vts_num, resolved[a].pgc_num)
+                    .cmp(&(resolved[b].vts_num, resolved[b].pgc_num))
+            })
+    });
+    for idx in bonus_indices {
+        out.push((idx, PlaylistRole::Bonus));
+    }
+
+    out
 }
 
 fn map_cells_to_segments(files: &[VtsFileInfo], cells: &[CellRange]) -> (Vec<ClipSegment>, u64) {

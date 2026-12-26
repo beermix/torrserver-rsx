@@ -2212,9 +2212,10 @@ async fn scenario_10_regression_plain_mkv_and_helpers() {
     assert_eq!(decoded.entries[0].id, ID_BASE_BDMV + 800);
 
     let mut stale = plan_sample;
-    stale.version = 999;
+    stale.version = 1;
     let stale_json = serialize_disc_plan(&stale).unwrap();
     assert!(deserialize_disc_plan(&stale_json).unwrap().is_none());
+    assert_eq!(tors_disc::CURRENT_SCHEMA_VERSION, 2);
 }
 
 // ============================================================================
