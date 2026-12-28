@@ -24,22 +24,22 @@ pub const DEFAULT_TRACKERS_LIST_URLS: &[&str] = &[
     "https://raw.githack.com/ngosang/trackerslist/master/trackers_best_ip.txt",
 ];
 
-/// Built-in local fallback trackers (matches Go `settings.DefaultTrackersText`).
+/// Built-in local fallback trackers (verified live HTTP + UDP endpoints, no dead/WSS stubs).
 pub const DEFAULT_TRACKERS_TEXT: &str = "\
-http://retracker.local/announce
-http://bt4.t-ru.org/ann?magnet
-http://retracker.mgts.by:80/announce
-http://tracker.city9x.com:2710/announce
-http://tracker.electro-torrent.pl:80/announce
-http://tracker.internetwarriors.net:1337/announce
+http://tracker.opentrackr.org:1337/announce
+http://43.250.54.126:6969/announce
+http://135.125.236.64:6969/announce
+http://211.75.205.188:6969/announce
 http://tracker2.itzmx.com:6961/announce
-udp://opentor.org:2710
-udp://public.popcorn-tracker.org:6969/announce
-udp://tracker.opentrackr.org:1337/announce
-http://bt.svao-ix.ru/announce
+http://tracker.internetwarriors.net:1337/announce
+udp://open.stealth.si:80/announce
+udp://tracker.torrent.eu.org:451/announce
+udp://tracker-udp.gbitt.info:80/announce
+udp://opentor.net:6969/announce
+udp://exodus.desync.com:6969/announce
 udp://explodie.org:6969/announce
-wss://tracker.btorrent.xyz
-wss://tracker.openwebtorrent.com";
+udp://209.141.59.16:6969/announce
+udp://185.121.168.96:1337/announce";
 
 /// Natural numeric string comparator matching Go `server/utils/strings.go::CompareStrings`.
 pub fn compare_strings(first: &str, second: &str) -> Ordering {
@@ -166,6 +166,35 @@ pub fn build_http_client_with_redirects(
     user_agent: &str,
     follow_redirects: bool,
 ) -> Result<reqwest::Client> {
+    build_http_client_inner(timeout, proxy_url, user_agent, follow_redirects, false, None)
+}
+
+/// Builds a pure-Rust `reqwest::Client` tuned for BitTorrent HTTP trackers:
+/// follows up to 5 redirects, sets a 3s connect timeout, and disables idle keep-alive pooling
+/// (avoiding stale proxy connection reuse errors against e.g. `tachyon-core`).
+pub fn build_tracker_http_client(
+    timeout: Duration,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+) -> Result<reqwest::Client> {
+    build_http_client_inner(
+        timeout,
+        proxy_url,
+        user_agent,
+        true,
+        true,
+        Some(Duration::from_secs(3)),
+    )
+}
+
+fn build_http_client_inner(
+    timeout: Duration,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+    follow_redirects: bool,
+    disable_idle_pool: bool,
+    connect_timeout: Option<Duration>,
+) -> Result<reqwest::Client> {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
 
@@ -188,6 +217,13 @@ pub fn build_http_client_with_redirects(
         .timeout(timeout)
         .user_agent(user_agent)
         .redirect(policy);
+
+    if disable_idle_pool {
+        builder = builder.pool_max_idle_per_host(0);
+    }
+    if let Some(ct) = connect_timeout {
+        builder = builder.connect_timeout(ct);
+    }
 
     if let Some(p_url) = proxy_url {
         let proxy = reqwest::Proxy::all(p_url)
@@ -404,10 +440,24 @@ impl TrackersManager {
         default_trackers_text: String,
         proxy_url: Option<String>,
     ) {
+        self.reconfigure_with_prefetch(custom_url, default_trackers_text, proxy_url, true);
+    }
+
+    pub fn reconfigure_with_prefetch(
+        self: &Arc<Self>,
+        custom_url: String,
+        default_trackers_text: String,
+        proxy_url: Option<String>,
+        should_prefetch: bool,
+    ) {
         *self.custom_url.write() = custom_url;
         *self.default_trackers_text.write() = default_trackers_text;
         *self.proxy_url.write() = proxy_url;
-        self.invalidate_cache();
+        *self.loaded.write() = None;
+        self.fetch_gen.fetch_add(1, AtomicOrdering::SeqCst);
+        if should_prefetch {
+            self.prefetch();
+        }
     }
 
     pub fn configured_default_trackers(&self) -> Vec<String> {
@@ -532,7 +582,12 @@ impl TrackersManager {
             anyhow::bail!("no trackers list URLs");
         }
         let proxy = self.proxy_url.read().clone();
-        let client = build_http_client(self.fetch_timeout, proxy.as_deref(), "qBittorrent/4.3.9")?;
+        let client = build_http_client_with_redirects(
+            self.fetch_timeout,
+            proxy.as_deref(),
+            "qBittorrent/4.3.9",
+            true,
+        )?;
         let mut errs = Vec::new();
         for url in urls {
             match Self::fetch_single_url(&client, url, local).await {

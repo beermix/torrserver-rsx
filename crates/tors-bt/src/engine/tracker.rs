@@ -1,18 +1,22 @@
 //! HTTP/HTTPS, UDP (BEP 15), and WSS stub BitTorrent tracker clients.
 
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use flate2::read::GzDecoder;
 use librqbit_bencode::BencodeValue;
 use librqbit_buffers::ByteBuf;
 use rand::Rng;
 use tokio::net::{UdpSocket, lookup_host};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::config::ProxyConfig;
 use crate::link::InfoHash;
-use crate::utils::build_http_client_with_redirects;
+use crate::utils::build_tracker_http_client;
 
 const UDP_PROTOCOL_ID: u64 = 0x417_2710_1980;
 const UDP_ACTION_CONNECT: u32 = 0;
@@ -80,10 +84,16 @@ pub fn percent_encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+const PROXIED_HTTP_TRACKER_CONCURRENCY: usize = 12;
+const UDP_TRACKER_CONCURRENCY: usize = 6;
+
 /// Tracker client holding an HTTP/HTTPS client configured according to `ProxyMode`.
 pub struct TrackerClient {
     http_client: reqwest::Client,
     enable_ipv6: bool,
+    uses_proxy: bool,
+    http_sem: Option<Arc<Semaphore>>,
+    udp_sem: Arc<Semaphore>,
 }
 
 impl TrackerClient {
@@ -91,12 +101,25 @@ impl TrackerClient {
         let http_proxy = proxy
             .filter(|p| p.proxies_http_trackers())
             .map(|p| p.raw_url.as_str());
+        let uses_proxy = http_proxy.is_some();
         let http_client =
-            build_http_client_with_redirects(Duration::from_secs(15), http_proxy, "qBittorrent/4.3.9", true)?;
+            build_tracker_http_client(Duration::from_secs(6), http_proxy, "qBittorrent/4.3.9")?;
+        let http_sem = if uses_proxy {
+            Some(Arc::new(Semaphore::new(PROXIED_HTTP_TRACKER_CONCURRENCY)))
+        } else {
+            None
+        };
         Ok(Self {
             http_client,
             enable_ipv6,
+            uses_proxy,
+            http_sem,
+            udp_sem: Arc::new(Semaphore::new(UDP_TRACKER_CONCURRENCY)),
         })
+    }
+
+    pub fn is_proxied(&self) -> bool {
+        self.uses_proxy
     }
 
     pub async fn announce(
@@ -127,8 +150,9 @@ impl TrackerClient {
         params: &AnnounceParams,
     ) -> Result<AnnounceResponse> {
         let sep = if tracker_url.contains('?') { '&' } else { '?' };
+        let key = derive_tracker_key(&params.peer_id);
         let mut full_url = format!(
-            "{tracker_url}{sep}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant={}",
+            "{tracker_url}{sep}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&no_peer_id=1&supportcrypto=1&key={key:08x}&numwant={}",
             percent_encode_bytes(&params.info_hash.0),
             percent_encode_bytes(&params.peer_id),
             params.port,
@@ -142,18 +166,76 @@ impl TrackerClient {
             full_url.push_str(ev);
         }
 
-        let resp = self
-            .http_client
-            .get(&full_url)
-            .send()
-            .await
-            .with_context(|| format!("HTTP tracker request failed: {tracker_url}"))?;
+        for attempt in 0..2 {
+            let permit = if let Some(ref sem) = self.http_sem {
+                Some(
+                    Arc::clone(sem)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("tracker HTTP semaphore closed"))?,
+                )
+            } else {
+                None
+            };
 
-        if !resp.status().is_success() {
-            bail!("HTTP tracker {tracker_url} returned status {}", resp.status());
+            let mut req = self.http_client.get(&full_url);
+            if self.uses_proxy {
+                req = req.header(reqwest::header::CONNECTION, "close");
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(permit);
+                    let msg = format!("{e:#}").to_ascii_lowercase();
+                    let transient = !e.is_timeout()
+                        && (e.is_connect()
+                            || e.is_request()
+                            || msg.contains("connection closed")
+                            || msg.contains("reset"));
+                    if attempt == 0 && transient {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    return Err(e)
+                        .with_context(|| format!("HTTP tracker request failed: {tracker_url}"));
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                if attempt == 0 && matches!(status.as_u16(), 502 | 503 | 504) {
+                    drop(resp);
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                let err_body = resp.bytes().await.unwrap_or_default();
+                drop(permit);
+                let snippet = String::from_utf8_lossy(&err_body[..err_body.len().min(256)]);
+                let snippet = snippet.trim();
+                if snippet.is_empty() {
+                    bail!("HTTP tracker {tracker_url} returned status {status}");
+                }
+                bail!("HTTP tracker {tracker_url} returned status {status}: {snippet}");
+            }
+
+            let is_gzip = resp
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("gzip"));
+            let raw_body = resp.bytes().await?;
+            drop(permit);
+            let decoded = if is_gzip || raw_body.starts_with(&[0x1f, 0x8b]) {
+                decompress_gzip_capped(&raw_body, 4 * 1024 * 1024)
+                    .with_context(|| format!("gzip decompress failed for HTTP tracker {tracker_url}"))?
+            } else {
+                raw_body.to_vec()
+            };
+            return parse_http_announce_response(&decoded, self.enable_ipv6);
         }
-        let body = resp.bytes().await?;
-        parse_http_announce_response(&body, self.enable_ipv6)
+        unreachable!("tracker announce retry loop always returns on attempt 1")
     }
 
     async fn announce_udp(
@@ -161,19 +243,51 @@ impl TrackerClient {
         tracker_url: &str,
         params: &AnnounceParams,
     ) -> Result<AnnounceResponse> {
+        let _udp_permit = Arc::clone(&self.udp_sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("tracker UDP semaphore closed"))?;
         let url = Url::parse(tracker_url).context("invalid UDP tracker URL")?;
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("UDP tracker missing host"))?;
         let port = url.port().unwrap_or(80);
 
-        let mut addrs = lookup_host((host, port))
+        let candidates: Vec<SocketAddr> = lookup_host((host, port))
             .await
-            .with_context(|| format!("DNS lookup failed for UDP tracker {host}:{port}"))?;
-        let remote = addrs
-            .find(|a| self.enable_ipv6 || a.is_ipv4())
-            .ok_or_else(|| anyhow::anyhow!("no suitable IP for UDP tracker {host}:{port}"))?;
+            .with_context(|| format!("DNS lookup failed for UDP tracker {host}:{port}"))?
+            .filter(|a| self.enable_ipv6 || a.is_ipv4())
+            .take(2)
+            .collect();
+        if candidates.is_empty() {
+            bail!("no suitable IP for UDP tracker {host}:{port}");
+        }
 
+        let key_bytes = derive_tracker_key(&params.peer_id).to_be_bytes();
+        let mut last_err = None;
+        for remote in candidates {
+            match self.announce_udp_single(remote, params, key_bytes).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let stop_here = msg.starts_with("UDP tracker error:")
+                        || msg.contains("timed out");
+                    last_err = Some(e);
+                    if stop_here {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("UDP tracker failed: {tracker_url}")))
+    }
+
+    async fn announce_udp_single(
+        &self,
+        remote: SocketAddr,
+        params: &AnnounceParams,
+        key_bytes: [u8; 4],
+    ) -> Result<AnnounceResponse> {
         let bind_addr: SocketAddr = if remote.is_ipv4() {
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
         } else {
@@ -182,7 +296,7 @@ impl TrackerClient {
         let sock = UdpSocket::bind(bind_addr).await?;
         sock.connect(remote).await?;
 
-        // 1. BEP 15 Connect
+        // 1. BEP 15 Connect (2 attempts with backoff, handling UDP_ACTION_ERROR immediately)
         let mut tx_id_bytes = [0u8; 4];
         rand::rng().fill_bytes(&mut tx_id_bytes);
         let tx_id = u32::from_be_bytes(tx_id_bytes);
@@ -194,15 +308,19 @@ impl TrackerClient {
 
         let mut recv_buf = [0u8; 4096];
         let mut conn_id = None;
-        for attempt in 0..2 {
+        for wait_ms in [1200u64, 2000u64] {
             sock.send(&conn_req).await?;
-            let wait = Duration::from_secs(4 << attempt);
+            let wait = Duration::from_millis(wait_ms);
             if let Ok(Ok(n)) = tokio::time::timeout(wait, sock.recv(&mut recv_buf)).await
-                && n >= 16
+                && n >= 8
             {
                 let action = u32::from_be_bytes(recv_buf[0..4].try_into().unwrap());
                 let resp_tx = u32::from_be_bytes(recv_buf[4..8].try_into().unwrap());
-                if action == UDP_ACTION_CONNECT && resp_tx == tx_id {
+                if resp_tx == tx_id && action == UDP_ACTION_ERROR {
+                    let msg = String::from_utf8_lossy(&recv_buf[8..n]);
+                    bail!("UDP tracker error: {msg}");
+                }
+                if n >= 16 && action == UDP_ACTION_CONNECT && resp_tx == tx_id {
                     conn_id = Some(u64::from_be_bytes(recv_buf[8..16].try_into().unwrap()));
                     break;
                 }
@@ -210,11 +328,9 @@ impl TrackerClient {
         }
         let conn_id = conn_id.ok_or_else(|| anyhow::anyhow!("UDP tracker connect timed out"))?;
 
-        // 2. BEP 15 Announce
+        // 2. BEP 15 Announce (2 attempts on lost datagrams)
         rand::rng().fill_bytes(&mut tx_id_bytes);
         let ann_tx_id = u32::from_be_bytes(tx_id_bytes);
-        let mut key_bytes = [0u8; 4];
-        rand::rng().fill_bytes(&mut key_bytes);
 
         let mut ann_req = [0u8; 98];
         ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
@@ -231,21 +347,36 @@ impl TrackerClient {
         ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
         ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
 
-        sock.send(&ann_req).await?;
-        let n = tokio::time::timeout(Duration::from_secs(6), sock.recv(&mut recv_buf))
-            .await
-            .map_err(|_| anyhow::anyhow!("UDP tracker announce timed out"))??;
+        let mut n = 0usize;
+        let mut got_reply = false;
+        for wait_ms in [1500u64, 2500u64] {
+            sock.send(&ann_req).await?;
+            if let Ok(Ok(sz)) =
+                tokio::time::timeout(Duration::from_millis(wait_ms), sock.recv(&mut recv_buf)).await
+                && sz >= 8
+            {
+                let action = u32::from_be_bytes(recv_buf[0..4].try_into().unwrap());
+                let resp_tx = u32::from_be_bytes(recv_buf[4..8].try_into().unwrap());
+                if resp_tx != ann_tx_id {
+                    continue;
+                }
+                if action == UDP_ACTION_ERROR {
+                    let msg = String::from_utf8_lossy(&recv_buf[8..sz]);
+                    bail!("UDP tracker error: {msg}");
+                }
+                if action != UDP_ACTION_ANNOUNCE {
+                    bail!("UDP tracker mismatched announce reply");
+                }
+                n = sz;
+                got_reply = true;
+                break;
+            }
+        }
+        if !got_reply {
+            bail!("UDP tracker announce timed out");
+        }
         if n < 20 {
             bail!("UDP tracker announce response too short ({n} bytes)");
-        }
-        let action = u32::from_be_bytes(recv_buf[0..4].try_into().unwrap());
-        let resp_tx = u32::from_be_bytes(recv_buf[4..8].try_into().unwrap());
-        if action == UDP_ACTION_ERROR {
-            let msg = String::from_utf8_lossy(&recv_buf[8..n]);
-            bail!("UDP tracker error: {msg}");
-        }
-        if action != UDP_ACTION_ANNOUNCE || resp_tx != ann_tx_id {
-            bail!("UDP tracker mismatched announce reply");
         }
 
         let interval = u32::from_be_bytes(recv_buf[8..12].try_into().unwrap());
@@ -354,4 +485,23 @@ fn parse_compact_peers_v6(data: &[u8], out: &mut Vec<SocketAddr>) {
             out.push(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)));
         }
     }
+}
+
+fn derive_tracker_key(peer_id: &[u8; 20]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in peer_id {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    if hash == 0 { 0x544f_5253 } else { hash }
+}
+
+fn decompress_gzip_capped(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder.take((max_bytes + 1) as u64).read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        bail!("gzip tracker response exceeds {max_bytes} byte limit");
+    }
+    Ok(out)
 }

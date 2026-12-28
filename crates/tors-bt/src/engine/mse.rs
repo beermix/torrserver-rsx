@@ -458,6 +458,197 @@ where
     })
 }
 
+/// Responds to an incoming BEP 8 MSE/PE handshake when `initial_bytes` did not start with
+/// the plaintext BitTorrent protocol header.
+///
+/// Matches `req2_xor_3` against `active_hashes`, preserves any `IA` (initial payload) bytes
+/// in `MseStream.prebuf` (e.g. a 68-byte BT handshake sent immediately inside IA), and returns
+/// `(matched_info_hash, mse_stream)`.
+pub async fn handshake_responder<S>(
+    mut stream: S,
+    initial_bytes: &[u8],
+    active_hashes: &[InfoHash],
+    force_encrypt: bool,
+) -> Result<(InfoHash, MseStream<S>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if initial_bytes.len() > 96 {
+        bail!("MSE initial_bytes exceeds 96 bytes");
+    }
+    if active_hashes.is_empty() {
+        bail!("MSE responder has no active info hashes");
+    }
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+
+    // 1. Read remaining bytes of initiator's DH public key Ya (96 bytes total)
+    let mut pub_a = [0u8; 96];
+    let have = initial_bytes.len();
+    pub_a[..have].copy_from_slice(initial_bytes);
+    if have < 96 {
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut pub_a[have..]))
+            .await
+            .map_err(|_| anyhow::anyhow!("MSE Ya read timeout"))??;
+    }
+
+    // 2. Generate responder DH keypair + random PadB (0..=64 bytes) and send Yb || PadB
+    let (priv_b, pad_b) = {
+        let mut rng = rand::rng();
+        let mut priv_b = [0u8; 20];
+        rng.fill_bytes(&mut priv_b);
+        let pad_b_len = (rng.next_u32() as usize) % 65;
+        let mut pad_b = vec![0u8; pad_b_len];
+        rng.fill_bytes(&mut pad_b);
+        (priv_b, pad_b)
+    };
+    let pub_b = dh_public_key(&priv_b);
+    stream.write_all(&pub_b).await?;
+    if !pad_b.is_empty() {
+        stream.write_all(&pad_b).await?;
+    }
+    stream.flush().await?;
+
+    // 3. Compute shared secret S, req1, req3, and sync on HASH('req1', S) within MAX_PAD_LEN + 20 bytes
+    let secret = dh_shared_secret(&pub_a, &priv_b);
+    let req1 = sha1_concat(&[b"req1", &secret]);
+    let req3 = sha1_concat(&[b"req3", &secret]);
+
+    let mut search = Vec::with_capacity(MAX_PAD_LEN + 64);
+    let req1_pos = loop {
+        if let Some(pos) = search.windows(20).position(|w| w == req1) {
+            break pos;
+        }
+        if search.len() > MAX_PAD_LEN + 20 {
+            bail!("MSE req1 sync failed (exceeded max PadA)");
+        }
+        let mut tmp = [0u8; 128];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("MSE req1 read timeout"))??;
+        if n == 0 {
+            bail!("MSE early eof waiting for req1");
+        }
+        search.extend_from_slice(&tmp[..n]);
+    };
+
+    let mut tail = search.split_off(req1_pos + 20);
+    // Read req2_xor_3 (20) + encrypted VC (8) + crypto_provide (4) + len(PadC) (2)
+    while tail.len() < 20 + 8 + 4 + 2 {
+        let mut tmp = [0u8; 128];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("MSE req2/VC read timeout"))??;
+        if n == 0 {
+            bail!("MSE early eof reading req2/VC");
+        }
+        tail.extend_from_slice(&tmp[..n]);
+    }
+
+    let mut req2_xor_3 = [0u8; 20];
+    req2_xor_3.copy_from_slice(&tail[..20]);
+    tail.drain(..20);
+
+    let matched_ih = active_hashes
+        .iter()
+        .copied()
+        .find(|ih| xor20(sha1_concat(&[b"req2", &ih.0]), req3) == req2_xor_3)
+        .ok_or_else(|| anyhow::anyhow!("MSE req2 did not match any active info hash"))?;
+
+    let skey = &matched_ih.0;
+    let key_a = sha1_concat(&[b"keyA", &secret, skey]);
+    let key_b = sha1_concat(&[b"keyB", &secret, skey]);
+    let mut dec = Rc4::new(&key_a);
+    let mut enc = Rc4::new(&key_b);
+
+    dec.apply(&mut tail[..14]);
+    if tail[..8] != VC {
+        bail!("MSE responder VC verification failed");
+    }
+    let crypto_provide = u32::from_be_bytes(tail[8..12].try_into().unwrap());
+    let pad_c_len = u16::from_be_bytes(tail[12..14].try_into().unwrap()) as usize;
+    if pad_c_len > MAX_PAD_LEN {
+        bail!("MSE PadC too large: {pad_c_len}");
+    }
+    tail.drain(..14);
+
+    while tail.len() < pad_c_len + 2 {
+        let mut tmp = [0u8; 128];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("MSE PadC read timeout"))??;
+        if n == 0 {
+            bail!("MSE early eof reading PadC");
+        }
+        tail.extend_from_slice(&tmp[..n]);
+    }
+    dec.apply(&mut tail[..pad_c_len + 2]);
+    let ia_len = u16::from_be_bytes(tail[pad_c_len..pad_c_len + 2].try_into().unwrap()) as usize;
+    if ia_len > 16_384 {
+        bail!("MSE IA payload too large: {ia_len}");
+    }
+    tail.drain(..pad_c_len + 2);
+
+    while tail.len() < ia_len {
+        let mut tmp = [0u8; 256];
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow::anyhow!("MSE IA read timeout"))??;
+        if n == 0 {
+            bail!("MSE early eof reading IA");
+        }
+        tail.extend_from_slice(&tmp[..n]);
+    }
+    let mut ia_bytes = tail.drain(..ia_len).collect::<Vec<u8>>();
+    if !ia_bytes.is_empty() {
+        dec.apply(&mut ia_bytes);
+    }
+
+    let crypto_select = if force_encrypt {
+        if (crypto_provide & CRYPTO_RC4) == 0 {
+            bail!("MSE peer does not offer RC4 while force_encrypt=true");
+        }
+        CRYPTO_RC4
+    } else if (crypto_provide & CRYPTO_RC4) != 0 {
+        CRYPTO_RC4
+    } else if (crypto_provide & CRYPTO_PLAINTEXT) != 0 {
+        CRYPTO_PLAINTEXT
+    } else {
+        bail!("MSE unsupported crypto_provide: {crypto_provide:#x}");
+    };
+
+    let mut resp = Vec::with_capacity(14);
+    resp.extend_from_slice(&VC);
+    resp.extend_from_slice(&crypto_select.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes()); // len(PadD) = 0
+    enc.apply(&mut resp);
+    stream.write_all(&resp).await?;
+    stream.flush().await?;
+
+    let (final_enc, final_dec) = match crypto_select {
+        CRYPTO_PLAINTEXT => (None, None),
+        CRYPTO_RC4 => {
+            if !tail.is_empty() {
+                dec.apply(&mut tail);
+            }
+            (Some(enc), Some(dec))
+        }
+        _ => unreachable!(),
+    };
+    ia_bytes.extend_from_slice(&tail);
+
+    Ok((
+        matched_ih,
+        MseStream {
+            inner: stream,
+            enc: final_enc,
+            dec: final_dec,
+            prebuf: ia_bytes,
+            prepos: 0,
+            write_buf: Vec::new(),
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +773,116 @@ mod tests {
             let mut got_r = vec![0u8; reply.len()];
             client.read_exact(&mut got_r).await.unwrap();
             assert_eq!(&got_r, reply);
+        }
+    }
+
+    #[tokio::test]
+    async fn mse_initiator_responder_with_ia_payload() {
+        let ih_other = InfoHash([0x11; 20]);
+        let ih_target = InfoHash([0xCD; 20]);
+        let active = vec![ih_other, ih_target];
+        let mut ia_payload = [0u8; 68];
+        ia_payload[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        for (i, b) in ia_payload[20..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+
+        for (provide, expected_select) in [
+            (CRYPTO_RC4, CRYPTO_RC4),
+            (CRYPTO_PLAINTEXT, CRYPTO_PLAINTEXT),
+        ] {
+            let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+            let active_cl = active.clone();
+            let server_task = tokio::spawn(async move {
+                let mut first20 = [0u8; 20];
+                server_io.read_exact(&mut first20).await.unwrap();
+                handshake_responder(server_io, &first20, &active_cl, false).await
+            });
+
+            // Manually drive initiator so we send a non-empty 68B IA payload.
+            let mut priv_a = [0u8; 20];
+            rand::rng().fill_bytes(&mut priv_a);
+            let pub_a = dh_public_key(&priv_a);
+            let pad_a = [0xAAu8; 17];
+            client_io.write_all(&pub_a).await.unwrap();
+            client_io.write_all(&pad_a).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            let mut pub_b = [0u8; 96];
+            client_io.read_exact(&mut pub_b).await.unwrap();
+
+            let secret = dh_shared_secret(&pub_b, &priv_a);
+            let skey = &ih_target.0;
+            let req1 = sha1_concat(&[b"req1", &secret]);
+            let req2_xor_3 = xor20(
+                sha1_concat(&[b"req2", skey]),
+                sha1_concat(&[b"req3", &secret]),
+            );
+            let key_a = sha1_concat(&[b"keyA", &secret, skey]);
+            let key_b = sha1_concat(&[b"keyB", &secret, skey]);
+            let mut enc = Rc4::new(&key_a);
+            let mut dec = Rc4::new(&key_b);
+
+            let mut stage3 = Vec::new();
+            stage3.extend_from_slice(&req1);
+            stage3.extend_from_slice(&req2_xor_3);
+            let mut enc_part = Vec::new();
+            enc_part.extend_from_slice(&VC);
+            enc_part.extend_from_slice(&provide.to_be_bytes());
+            enc_part.extend_from_slice(&5u16.to_be_bytes()); // PadC len
+            enc_part.extend_from_slice(&[0u8; 5]);
+            enc_part.extend_from_slice(&(ia_payload.len() as u16).to_be_bytes());
+            enc_part.extend_from_slice(&ia_payload);
+            enc.apply(&mut enc_part);
+            stage3.extend_from_slice(&enc_part);
+            client_io.write_all(&stage3).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            let mut expected_vc = VC;
+            let mut probe = Rc4::new(&key_b);
+            probe.apply(&mut expected_vc);
+            let mut search = Vec::new();
+            let pos = loop {
+                if let Some(p) = search.windows(8).position(|w| w == expected_vc) {
+                    break p;
+                }
+                let mut tmp = [0u8; 64];
+                let n = client_io.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                search.extend_from_slice(&tmp[..n]);
+            };
+            let mut tail = search.split_off(pos + 8);
+            let mut adv = [0u8; 8];
+            dec.apply(&mut adv);
+            while tail.len() < 6 {
+                let mut tmp = [0u8; 32];
+                let n = client_io.read(&mut tmp).await.unwrap();
+                tail.extend_from_slice(&tmp[..n]);
+            }
+            dec.apply(&mut tail[..6]);
+            assert_eq!(u32::from_be_bytes(tail[0..4].try_into().unwrap()), expected_select);
+
+            let (matched_ih, mut server_mse) = server_task.await.unwrap().unwrap();
+            assert_eq!(matched_ih, ih_target);
+
+            let mut got_ia = [0u8; 68];
+            server_mse.read_exact(&mut got_ia).await.unwrap();
+            assert_eq!(got_ia, ia_payload);
+
+            // Verify post-IA framing works in both crypto modes.
+            let mut client_mse = MseStream {
+                inner: client_io,
+                enc: if expected_select == CRYPTO_RC4 { Some(enc) } else { None },
+                dec: if expected_select == CRYPTO_RC4 { Some(dec) } else { None },
+                prebuf: Vec::new(),
+                prepos: 0,
+                write_buf: Vec::new(),
+            };
+            client_mse.write_all(b"post-ia-msg").await.unwrap();
+            client_mse.flush().await.unwrap();
+            let mut got_post = [0u8; 11];
+            server_mse.read_exact(&mut got_post).await.unwrap();
+            assert_eq!(&got_post, b"post-ia-msg");
         }
     }
 }

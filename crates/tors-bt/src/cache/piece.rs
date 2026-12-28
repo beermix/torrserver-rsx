@@ -76,6 +76,12 @@ impl MemPiece {
         self.buffer.read().clone()
     }
 
+    /// Borrows the backing buffer in-place without allocating a full-piece copy (e.g. SHA-1 check).
+    pub fn with_full_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let guard = self.buffer.read();
+        guard.as_deref().map(f)
+    }
+
     /// Total allocated RAM held by this piece's backing buffer.
     pub fn allocated(&self) -> i64 {
         self.buffer
@@ -324,7 +330,8 @@ impl Piece {
                 self.size.store(new_size, Ordering::Release);
                 delta_size = new_size - old_size;
             }
-            self.notify.notify_waiters();
+            // Do NOT wake readers on partial blocks: `available_bytes_at` strictly requires
+            // SHA-1 completion (`complete == true`), which wakes waiters in `mark_complete()`.
         }
         Ok((n, newly_allocated, delta_size))
     }
@@ -346,6 +353,14 @@ impl Piece {
         match &self.backend {
             PieceBackend::Mem(m) => m.read_full(),
             PieceBackend::Disk(d) => d.read_full(),
+        }
+    }
+
+    /// Evaluates `f` over the full piece bytes without copying the RAM buffer (zero-copy SHA-1).
+    pub fn verify_with(&self, f: impl FnOnce(&[u8]) -> bool) -> bool {
+        match &self.backend {
+            PieceBackend::Mem(m) => m.with_full_slice(f).unwrap_or(false),
+            PieceBackend::Disk(d) => d.read_full().as_deref().is_some_and(f),
         }
     }
 

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
@@ -32,6 +33,14 @@ use crate::utils::{
     IpBlocklist, TokenBucket, TrackersManager, check_img_url, get_trackers_from_file,
     peer_id_random,
 };
+
+pub(crate) const DEFAULT_DHT_BOOTSTRAP_ADDRS: &[&str] = &[
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+];
+
+/// Max concurrent outbound uTP dial attempts across the server (prevents CGNAT UDP 5-tuple bursts).
+const MAX_CONCURRENT_UTP_DIALS: usize = 10;
 
 struct RuntimeState {
     shared: Arc<EngineShared>,
@@ -106,7 +115,8 @@ impl BtServer {
     /// Starts listeners (TCP, uTP, DHT, LPD) and brings the BitTorrent client online.
     pub async fn connect(self: &Arc<Self>) -> Result<()> {
         let cfg = self.config.read().clone();
-        if cfg.retrackers_mode == 1 || cfg.retrackers_mode == 3 {
+        let retrackers_mode = cfg.retrackers_mode;
+        if retrackers_mode == 1 || retrackers_mode == 3 {
             self.trackers_mgr.prefetch();
         }
 
@@ -116,6 +126,7 @@ impl BtServer {
         let blocklist = Arc::new(IpBlocklist::load_from_dir(&cfg.data_path));
         let tracker_client = Arc::new(TrackerClient::new(cfg.proxy.as_ref(), cfg.enable_ipv6)?);
         let total_half_open = Arc::new(Semaphore::new(cfg.total_half_open_conns.max(1)));
+        let utp_dial_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UTP_DIALS));
         let dl_limiter = TokenBucket::from_kb_per_sec(cfg.download_rate_limit);
         let ul_limiter = TokenBucket::from_kb_per_sec(cfg.upload_rate_limit);
 
@@ -160,6 +171,10 @@ impl BtServer {
             let utp_bind = SocketAddr::new(bind_addr.ip(), listen_port);
             let opts = SocketOpts {
                 cancellation_token: cancel.child_token(),
+                disable_nagle: true,
+                dont_wait_for_lastack: true,
+                max_retransmissions: NonZeroUsize::new(3),
+                mtu_probe_max_retransmissions: Some(0),
                 ..Default::default()
             };
             match UtpSocketUdp::new_udp_with_opts(utp_bind, opts, Default::default()).await {
@@ -182,9 +197,15 @@ impl BtServer {
                 },
                 0,
             );
+            let bootstrap_addrs = cfg.dht_bootstrap_addrs.clone().unwrap_or_else(|| {
+                DEFAULT_DHT_BOOTSTRAP_ADDRS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            });
             let dht_cfg = DhtConfig {
                 peer_id: Some(librqbit_core::hash_id::Id20::new(peer_id)),
-                bootstrap_addrs: cfg.dht_bootstrap_addrs.clone(),
+                bootstrap_addrs: Some(bootstrap_addrs),
                 listen_addr: Some(dht_bind),
                 cancellation_token: Some(cancel.child_token()),
                 ..Default::default()
@@ -227,6 +248,7 @@ impl BtServer {
             blocklist,
             tracker_client,
             total_half_open,
+            utp_dial_sem,
             dl_limiter,
             ul_limiter,
             dht,
@@ -238,6 +260,7 @@ impl BtServer {
             on_remove,
         });
 
+        let force_encrypt = shared.config.force_encrypt;
         // Spawn TCP accept loop
         if let Some(listener) = tcp_listener {
             let torrents = Arc::clone(&self.torrents);
@@ -251,7 +274,13 @@ impl BtServer {
                             let _ = stream.set_nodelay(true);
                             let tmap = Arc::clone(&torrents);
                             tokio::spawn(async move {
-                                handle_incoming_stream(PeerStream::Tcp(stream), addr, tmap).await;
+                                handle_incoming_stream(
+                                    PeerStream::Tcp(stream),
+                                    addr,
+                                    tmap,
+                                    force_encrypt,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -272,7 +301,13 @@ impl BtServer {
                             let addr = stream.remote_addr();
                             let tmap = Arc::clone(&torrents);
                             tokio::spawn(async move {
-                                handle_incoming_stream(PeerStream::Utp(stream), addr, tmap).await;
+                                handle_incoming_stream(
+                                    PeerStream::Utp(stream),
+                                    addr,
+                                    tmap,
+                                    force_encrypt,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -292,6 +327,24 @@ impl BtServer {
                             if let Some(t) = torrents.get(&ih) {
                                 t.add_peers([peer]);
                             }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Spawn periodic remote trackerslist refresh (matches Go trackersRefreshLoop: 12h)
+        if retrackers_mode == 1 || retrackers_mode == 3 {
+            let tm = Arc::clone(&self.trackers_mgr);
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(12 * 3600));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = c.cancelled() => return,
+                        _ = tick.tick() => {
+                            tm.refresh_once().await;
                         }
                     }
                 }
@@ -347,11 +400,23 @@ impl BtServer {
             .map(|p| p.raw_url.clone());
         let custom_url = new_config.trackers_list_url.clone();
         let def_trackers = new_config.default_trackers.clone();
+        let should_prefetch =
+            new_config.retrackers_mode == 1 || new_config.retrackers_mode == 3;
         *self.config.write() = new_config;
         self.trackers_mgr
-            .reconfigure(custom_url, def_trackers, proxy_for_list);
+            .reconfigure_with_prefetch(custom_url, def_trackers, proxy_for_list, should_prefetch);
         self.disconnect();
         self.connect().await
+    }
+
+    fn resolve_runtime_trackers(&self, base_trackers: &[Vec<String>], cfg: &BtConfig) -> Vec<String> {
+        let defs = if cfg.retrackers_mode == 1 || cfg.retrackers_mode == 3 {
+            self.trackers_mgr.get_def_trackers()
+        } else {
+            Vec::new()
+        };
+        let file_trackers = get_trackers_from_file(&cfg.data_path);
+        compute_effective_trackers(base_trackers, cfg.retrackers_mode, &defs, &file_trackers)
     }
 
     /// Atomically returns the existing live `Torrent` for `hash` or starts and inserts a single
@@ -368,7 +433,8 @@ impl BtServer {
                 if !occ.get().is_closed() {
                     return Ok((Arc::clone(occ.get()), false));
                 }
-                let t = Torrent::start(spec, shared)?;
+                let runtime_trackers = self.resolve_runtime_trackers(&spec.trackers, &shared.config);
+                let t = Torrent::start(spec, runtime_trackers, shared)?;
                 if let Some(db) = db_meta {
                     t.set_metadata_fields(
                         Some(db.title.clone()),
@@ -383,7 +449,8 @@ impl BtServer {
                 Ok((t, true))
             }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
-                let t = Torrent::start(spec, shared)?;
+                let runtime_trackers = self.resolve_runtime_trackers(&spec.trackers, &shared.config);
+                let t = Torrent::start(spec, runtime_trackers, shared)?;
                 if let Some(db) = db_meta {
                     t.set_metadata_fields(
                         Some(db.title.clone()),
@@ -416,33 +483,6 @@ impl BtServer {
             .map(|r| Arc::clone(&r.shared))
             .ok_or_else(|| anyhow::anyhow!("BT client not connected"))?;
 
-        // Apply RetrackersMode (0=none, 1=add, 2=remove, 3=replace)
-        match shared.config.retrackers_mode {
-            1 => {
-                let defs = self.trackers_mgr.get_def_trackers();
-                if !defs.is_empty() {
-                    spec.trackers.push(defs);
-                }
-            }
-            2 => {
-                spec.trackers.clear();
-            }
-            3 => {
-                let defs = self.trackers_mgr.get_def_trackers();
-                spec.trackers = if defs.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![defs]
-                };
-            }
-            _ => {}
-        }
-
-        let file_trackers = get_trackers_from_file(&shared.config.data_path);
-        if !file_trackers.is_empty() {
-            spec.trackers.push(file_trackers);
-        }
-
         let db_rec = self.store.get_torrent(spec.info_hash);
         if spec.info_bytes.is_none()
             && let Some(ref db) = db_rec
@@ -450,7 +490,7 @@ impl BtServer {
             spec.info_bytes = db.info_bytes.clone();
         }
 
-        let (torr, _) = self.get_or_insert_active(spec.clone(), shared, None)?;
+        let (torr, _) = self.get_or_insert_active(spec, shared, None)?;
 
         // Populate metadata fields: explicit non-empty request fields take precedence over
         // auto-populated torrent info name (matching Go `apihelper.go`).
@@ -645,15 +685,15 @@ impl BtServer {
                 .or_insert_with(|| Torrent::from_db_record(&db_rec));
         }
 
-        let mut list: Vec<Arc<Torrent>> = merged.into_values().collect();
-        list.sort_by(|a, b| {
-            let sa = a.status();
-            let sb = b.status();
-            sb.timestamp
-                .cmp(&sa.timestamp)
-                .then_with(|| sb.title.cmp(&sa.title))
-        });
-        list
+        let mut keyed: Vec<(i64, String, Arc<Torrent>)> = merged
+            .into_values()
+            .map(|t| {
+                let st = t.status();
+                (st.timestamp, st.title, t)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        keyed.into_iter().map(|(_, _, t)| t).collect()
     }
 
     /// Persists a torrent record to `TorrentStore` (validating poster URL when changed).
@@ -751,6 +791,56 @@ impl BtServer {
     }
 }
 
+pub(crate) fn compute_effective_trackers(
+    base_trackers: &[Vec<String>],
+    retrackers_mode: i32,
+    def_trackers: &[String],
+    file_trackers: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    match retrackers_mode {
+        1 => {
+            for tier in base_trackers {
+                for u in tier {
+                    push_unique(u);
+                }
+            }
+            for u in def_trackers {
+                push_unique(u);
+            }
+        }
+        2 => {
+            // Remove torrent trackers; trackers.txt below still applies if present.
+        }
+        3 => {
+            for u in def_trackers {
+                push_unique(u);
+            }
+        }
+        _ => {
+            for tier in base_trackers {
+                for u in tier {
+                    push_unique(u);
+                }
+            }
+        }
+    }
+
+    for u in file_trackers {
+        push_unique(u);
+    }
+
+    out
+}
+
 fn resolve_bind_addr(cfg: &BtConfig) -> SocketAddr {
     if let Some(ref addr_str) = cfg.tor_addr
         && let Ok(addr) = addr_str.parse::<SocketAddr>()
@@ -769,19 +859,69 @@ async fn handle_incoming_stream(
     mut stream: PeerStream,
     addr: SocketAddr,
     torrents: Arc<DashMap<InfoHash, Arc<Torrent>>>,
+    force_encrypt: bool,
 ) {
-    let mut hs_buf = [0u8; 68];
-    let ok = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut hs_buf)).await;
+    const BT_PROTOCOL_HEADER: &[u8; 20] = b"\x13BitTorrent protocol";
+    let mut first20 = [0u8; 20];
+    let ok = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut first20)).await;
     if !matches!(ok, Ok(Ok(_))) {
+        return;
+    }
+
+    if &first20 == BT_PROTOCOL_HEADER {
+        if force_encrypt {
+            return;
+        }
+        let mut hs_buf = [0u8; 68];
+        hs_buf[..20].copy_from_slice(&first20);
+        let ok2 =
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut hs_buf[20..]))
+                .await;
+        if !matches!(ok2, Ok(Ok(_))) {
+            return;
+        }
+        let Ok((hs, _)) = Handshake::deserialize(&hs_buf) else {
+            return;
+        };
+        let ih = InfoHash(hs.info_hash.0);
+        if let Some(entry) = torrents.get(&ih) {
+            let torr = Arc::clone(entry.value());
+            drop(entry);
+            torr.handle_incoming_peer(stream, addr, hs);
+        }
+        return;
+    }
+
+    let active_hashes: Vec<InfoHash> = torrents
+        .iter()
+        .filter(|e| !e.value().is_closed())
+        .map(|e| *e.key())
+        .collect();
+    if active_hashes.is_empty() {
+        return;
+    }
+    let Ok((matched_ih, mse)) =
+        crate::engine::mse::handshake_responder(stream, &first20, &active_hashes, force_encrypt)
+            .await
+    else {
+        return;
+    };
+    let mut mse_stream = PeerStream::Mse(Box::new(mse));
+    let mut hs_buf = [0u8; 68];
+    let ok_hs =
+        tokio::time::timeout(Duration::from_secs(10), mse_stream.read_exact(&mut hs_buf)).await;
+    if !matches!(ok_hs, Ok(Ok(_))) {
         return;
     }
     let Ok((hs, _)) = Handshake::deserialize(&hs_buf) else {
         return;
     };
-    let ih = InfoHash(hs.info_hash.0);
-    if let Some(entry) = torrents.get(&ih) {
+    if hs.info_hash.0 != matched_ih.0 {
+        return;
+    }
+    if let Some(entry) = torrents.get(&matched_ih) {
         let torr = Arc::clone(entry.value());
         drop(entry);
-        torr.handle_incoming_peer(stream, addr, hs);
+        torr.handle_incoming_peer(mse_stream, addr, hs);
     }
 }

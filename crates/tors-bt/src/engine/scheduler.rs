@@ -32,6 +32,7 @@ pub struct TorrentStats {
     pub total_peers: AtomicI32,
     pub pending_peers: AtomicI32,
     pub active_peers: AtomicI32,
+    pub unchoked_peers: AtomicI32,
     pub connected_seeders: AtomicI32,
     pub half_open_peers: AtomicI32,
 }
@@ -47,9 +48,20 @@ pub struct BlockRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockState {
     Missing,
-    InFlight { peer_id: u64, since: Instant },
+    InFlight {
+        peer_id: u64,
+        since: Instant,
+        hedges: u8,
+        last_hedged: Option<Instant>,
+    },
     Received,
 }
+
+const MAX_BLOCK_HEDGES: u8 = 1;
+/// Hedge `Now` blocks once the piece is near completion (avoids duplicating healthy WAN pipelines).
+const NOW_ENDGAME_REMAINING_BLOCKS: usize = 24;
+/// Delay before hedging a `Now` block held by a brand-new peer with no measured throughput yet.
+const UNPROVEN_HOLDER_HEDGE_AFTER: Duration = Duration::from_millis(700);
 
 struct PieceDownloadState {
     priority: PiecePriority,
@@ -57,11 +69,46 @@ struct PieceDownloadState {
     verifying: bool,
     generation: u64,
     first_block: usize,
+    received_blocks: usize,
     contributors: HashSet<u64>,
     exclusive_peer: Option<u64>,
     exclusive_last_progress: Option<Instant>,
     exclusive_since: Option<Instant>,
     blocks: Vec<BlockState>,
+}
+
+struct SchedulerState {
+    pieces: Vec<PieceDownloadState>,
+    /// Sorted list of active `(priority, piece_idx)` (highest priority first, then lowest idx).
+    /// Avoids scanning all pieces (e.g. 10,000+ in 4K remuxes) on every block arrival.
+    active_pieces: Vec<(PiecePriority, usize)>,
+}
+
+impl SchedulerState {
+    fn sync_active_piece(&mut self, idx: usize) {
+        let Some(p) = self.pieces.get(idx) else {
+            return;
+        };
+        let want = !p.complete && !p.verifying && p.priority > PiecePriority::None;
+        if let Some(pos) = self.active_pieces.iter().position(|&(_, i)| i == idx) {
+            if !want {
+                self.active_pieces.swap_remove(pos);
+                self.active_pieces
+                    .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                return;
+            }
+            if self.active_pieces[pos].0 == p.priority {
+                return;
+            }
+            self.active_pieces[pos].0 = p.priority;
+            self.active_pieces
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        } else if want {
+            self.active_pieces.push((p.priority, idx));
+            self.active_pieces
+                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+    }
 }
 
 struct ParanoidState {
@@ -81,7 +128,7 @@ pub struct PieceScheduler {
     meta: Arc<TorrentMetaInfo>,
     cache: Arc<Cache>,
     stats: Arc<TorrentStats>,
-    state: Mutex<Vec<PieceDownloadState>>,
+    state: Mutex<SchedulerState>,
     peer_addrs: Mutex<HashMap<u64, SocketAddr>>,
     banned_peers: Mutex<HashSet<u64>>,
     ban_hook: RwLock<Option<BanHook>>,
@@ -118,6 +165,7 @@ impl PieceScheduler {
                 verifying: false,
                 generation: 0,
                 first_block: 0,
+                received_blocks: if complete { num_blocks } else { 0 },
                 contributors: HashSet::new(),
                 exclusive_peer: None,
                 exclusive_last_progress: None,
@@ -130,7 +178,10 @@ impl PieceScheduler {
             meta,
             cache,
             stats,
-            state: Mutex::new(pieces),
+            state: Mutex::new(SchedulerState {
+                pieces,
+                active_pieces: Vec::with_capacity(32),
+            }),
             peer_addrs: Mutex::new(HashMap::new()),
             banned_peers: Mutex::new(HashSet::new()),
             ban_hook: RwLock::new(None),
@@ -144,7 +195,7 @@ impl PieceScheduler {
             peer_speeds: Mutex::new(HashMap::new()),
             request_timeout: Duration::from_secs(6),
             now_request_timeout: Duration::from_millis(1500),
-            now_hedge_after: Duration::from_millis(400),
+            now_hedge_after: Duration::from_millis(500),
             fast_hedge_after: Duration::from_millis(200),
         });
 
@@ -223,11 +274,12 @@ impl PieceScheduler {
             self.cache.release_piece_keep_priority(*pid);
         }
         {
-            let mut guard = self.state.lock();
+            let mut st = self.state.lock();
             for pid in piece_ids {
-                if let Some(p) = guard.get_mut(pid) {
+                if let Some(p) = st.pieces.get_mut(pid) {
                     p.verifying = false;
                 }
+                st.sync_active_piece(pid);
             }
         }
         self.bump_work();
@@ -250,8 +302,8 @@ impl PieceScheduler {
     ) {
         let mut wake = false;
         {
-            let mut guard = self.state.lock();
-            if let Some(p) = guard.get_mut(piece_id) {
+            let mut st = self.state.lock();
+            if let Some(p) = st.pieces.get_mut(piece_id) {
                 let old_prio = p.priority;
                 let old_first = p.first_block;
                 p.priority = prio;
@@ -281,6 +333,7 @@ impl PieceScheduler {
                         wake = true;
                     }
                 }
+                st.sync_active_piece(piece_id);
             }
         }
         if wake {
@@ -289,12 +342,13 @@ impl PieceScheduler {
     }
 
     pub fn on_piece_evicted(&self, piece_id: usize) {
-        let mut guard = self.state.lock();
-        if let Some(p) = guard.get_mut(piece_id) {
+        let mut st = self.state.lock();
+        if let Some(p) = st.pieces.get_mut(piece_id) {
             p.generation = p.generation.wrapping_add(1);
             p.complete = false;
             p.verifying = false;
             p.first_block = 0;
+            p.received_blocks = 0;
             p.contributors.clear();
             p.exclusive_peer = None;
             p.exclusive_last_progress = None;
@@ -302,7 +356,8 @@ impl PieceScheduler {
             for b in &mut p.blocks {
                 *b = BlockState::Missing;
             }
-            drop(guard);
+            st.sync_active_piece(piece_id);
+            drop(st);
             self.bump_work();
         }
     }
@@ -310,8 +365,57 @@ impl PieceScheduler {
     /// Returns true if an in-flight block should be cancelled (piece completed, deprioritized,
     /// owned by another peer in paranoid mode, or block already received).
     pub fn should_cancel_block(&self, req: &BlockRequest) -> bool {
-        let guard = self.state.lock();
-        let Some(p) = guard.get(req.piece as usize) else {
+        let st = self.state.lock();
+        Self::is_block_stale_locked(&st.pieces, req)
+    }
+
+    /// Batched version of `should_cancel_block` + timeout scan + in-flight release under a single
+    /// lock acquisition (at most one `bump_work()` call instead of one per cancelled block).
+    /// Returns `(req, was_timeout)` pairs that should be cancelled on the wire.
+    pub fn collect_and_release_stale_blocks(
+        &self,
+        peer_id: u64,
+        inflight: &HashMap<BlockRequest, Instant>,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<(BlockRequest, bool)> {
+        if inflight.is_empty() {
+            return Vec::new();
+        }
+        let mut to_cancel = Vec::new();
+        let mut released_any = false;
+        {
+            let mut st = self.state.lock();
+            for (&req, &sent_at) in inflight {
+                let stale = Self::is_block_stale_locked(&st.pieces, &req);
+                let timed_out = now.duration_since(sent_at) >= timeout;
+                if stale || timed_out {
+                    let was_timeout = timed_out && !stale;
+                    if was_timeout
+                        && let Some(p) = st.pieces.get_mut(req.piece as usize)
+                        && !p.complete
+                    {
+                        let blk_idx = (req.begin as usize) / BLOCK_SIZE;
+                        if let Some(b) = p.blocks.get_mut(blk_idx)
+                            && matches!(*b, BlockState::InFlight { peer_id: holder, .. } if holder == peer_id)
+                        {
+                            *b = BlockState::Missing;
+                            released_any = true;
+                        }
+                    }
+                    to_cancel.push((req, was_timeout));
+                }
+            }
+        }
+        if released_any {
+            self.bump_work();
+        }
+        to_cancel
+    }
+
+    #[inline]
+    fn is_block_stale_locked(pieces: &[PieceDownloadState], req: &BlockRequest) -> bool {
+        let Some(p) = pieces.get(req.piece as usize) else {
             return true;
         };
         if p.complete || p.verifying || p.priority == PiecePriority::None {
@@ -327,8 +431,8 @@ impl PieceScheduler {
     pub fn release_single_block(&self, peer_id: u64, req: &BlockRequest) {
         let mut released = false;
         {
-            let mut guard = self.state.lock();
-            if let Some(p) = guard.get_mut(req.piece as usize)
+            let mut st = self.state.lock();
+            if let Some(p) = st.pieces.get_mut(req.piece as usize)
                 && !p.complete
             {
                 let blk_idx = (req.begin as usize) / BLOCK_SIZE;
@@ -347,20 +451,18 @@ impl PieceScheduler {
 
     /// Returns true if a peer with `peer_has` bitfield has at least one wanted piece.
     pub fn is_interested_in(&self, peer_has: &[bool]) -> bool {
-        let guard = self.state.lock();
-        guard.iter().enumerate().any(|(idx, p)| {
-            !p.complete
-                && p.priority > PiecePriority::None
-                && peer_has.get(idx).copied().unwrap_or(false)
-        })
+        let st = self.state.lock();
+        st.active_pieces
+            .iter()
+            .any(|&(_, idx)| peer_has.get(idx).copied().unwrap_or(false))
     }
 
     /// Builds our current bitfield bytes for sending to newly connected peers.
     pub fn our_bitfield(&self) -> Vec<u8> {
-        let guard = self.state.lock();
-        let num_bytes = guard.len().div_ceil(8);
+        let st = self.state.lock();
+        let num_bytes = st.pieces.len().div_ceil(8);
         let mut bf = vec![0u8; num_bytes];
-        for (idx, p) in guard.iter().enumerate() {
+        for (idx, p) in st.pieces.iter().enumerate() {
             if p.complete {
                 bf[idx / 8] |= 1 << (7 - (idx % 8));
             }
@@ -386,199 +488,281 @@ impl PieceScheduler {
         let mut picked = Vec::with_capacity(max_requests);
 
         {
-            let mut guard = self.state.lock();
+            let mut st = self.state.lock();
+            if st.active_pieces.is_empty() {
+                return picked;
+            }
+            let speeds = self.peer_speeds.lock();
+            let peer_bps = speeds.get(&peer_id).copied().unwrap_or(0.0);
 
-            // Collect candidate pieces with priority > None, not complete/verifying, and available at this peer.
-            let mut candidates: Vec<(PiecePriority, usize)> = guard
+            // Split active pieces into Now vs non-Now (already sorted by priority desc, idx asc).
+            let now_end = st
+                .active_pieces
                 .iter()
-                .enumerate()
-                .filter(|(idx, p)| {
-                    !p.complete
-                        && !p.verifying
-                        && p.priority > PiecePriority::None
-                        && peer_has.get(*idx).copied().unwrap_or(false)
-                })
-                .map(|(idx, p)| (p.priority, idx))
-                .collect();
+                .position(|&(prio, _)| prio != PiecePriority::Now)
+                .unwrap_or(st.active_pieces.len());
 
-            // Highest priority first, then lowest piece index (sequential streaming order!).
-            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let assign_from_range = |st: &mut SchedulerState,
+                                     range: std::ops::Range<usize>,
+                                     picked: &mut Vec<BlockRequest>,
+                                     to_clear: &mut Vec<usize>| {
+                for pos in range {
+                    if picked.len() >= max_requests {
+                        break;
+                    }
+                    let (prio, piece_idx) = st.active_pieces[pos];
+                    if !peer_has.get(piece_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let p_len = self.meta.piece_len(piece_idx);
+                    let p_state = &mut st.pieces[piece_idx];
+                    if p_state.complete || p_state.verifying {
+                        continue;
+                    }
 
-            // Pass 1: pick Missing or timed-out InFlight blocks (cycling from `first_block`).
-            for &(prio, piece_idx) in &candidates {
-                if picked.len() >= max_requests {
-                    break;
-                }
-                let p_len = self.meta.piece_len(piece_idx);
-                let p_state = &mut guard[piece_idx];
-
-                if paranoid {
-                    if let Some(owner) = p_state.exclusive_peer {
-                        if owner != peer_id {
-                            let stalled = p_state.exclusive_last_progress.is_some_and(|t| {
-                                now.duration_since(t)
-                                    >= Duration::from_secs(PARANOID_OWNER_STALL_SECS)
-                            });
-                            let slow_now = if !stalled
-                                && prio == PiecePriority::Now
-                                && p_state.exclusive_since.is_some_and(|t| {
-                                    now.duration_since(t) >= Duration::from_secs(4)
-                                })
-                            {
-                                let speeds = self.peer_speeds.lock();
-                                let peer_bps = speeds.get(&peer_id).copied().unwrap_or(0.0);
-                                let owner_bps = speeds.get(&owner).copied().unwrap_or(0.0);
-                                peer_bps > 512_000.0 && owner_bps < peer_bps * 0.20
-                            } else {
-                                false
-                            };
-                            if stalled || slow_now {
-                                // Owner stalled or too slow on Now piece: cleanly reset before switching.
+                    if paranoid {
+                        if let Some(owner) = p_state.exclusive_peer {
+                            if owner != peer_id {
+                                let stalled = p_state.exclusive_last_progress.is_some_and(|t| {
+                                    now.duration_since(t)
+                                        >= Duration::from_secs(PARANOID_OWNER_STALL_SECS)
+                                });
+                                let slow_now = if !stalled
+                                    && prio == PiecePriority::Now
+                                    && p_state.exclusive_since.is_some_and(|t| {
+                                        now.duration_since(t) >= Duration::from_secs(4)
+                                    })
+                                {
+                                    let owner_bps = speeds.get(&owner).copied().unwrap_or(0.0);
+                                    peer_bps > 512_000.0 && owner_bps < peer_bps * 0.20
+                                } else {
+                                    false
+                                };
+                                if stalled || slow_now {
+                                    p_state.generation = p_state.generation.wrapping_add(1);
+                                    p_state.verifying = true;
+                                    p_state.received_blocks = 0;
+                                    p_state.exclusive_peer = None;
+                                    p_state.exclusive_last_progress = None;
+                                    p_state.exclusive_since = None;
+                                    p_state.contributors.clear();
+                                    for b in &mut p_state.blocks {
+                                        *b = BlockState::Missing;
+                                    }
+                                    to_clear.push(piece_idx);
+                                }
+                                continue;
+                            }
+                        } else {
+                            let mixed = !p_state.contributors.is_empty()
+                                && !(p_state.contributors.len() == 1
+                                    && p_state.contributors.contains(&peer_id));
+                            if mixed {
                                 p_state.generation = p_state.generation.wrapping_add(1);
                                 p_state.verifying = true;
-                                p_state.exclusive_peer = None;
-                                p_state.exclusive_last_progress = None;
-                                p_state.exclusive_since = None;
+                                p_state.received_blocks = 0;
                                 p_state.contributors.clear();
                                 for b in &mut p_state.blocks {
                                     *b = BlockState::Missing;
                                 }
                                 to_clear.push(piece_idx);
+                                continue;
                             }
-                            continue;
+                            p_state.exclusive_peer = Some(peer_id);
+                            p_state.exclusive_last_progress = Some(now);
+                            p_state.exclusive_since = Some(now);
                         }
+                    }
+
+                    let timeout = if prio == PiecePriority::Now {
+                        self.now_request_timeout
                     } else {
-                        let mixed = !p_state.contributors.is_empty()
-                            && !(p_state.contributors.len() == 1
-                                && p_state.contributors.contains(&peer_id));
-                        if mixed {
-                            // Never mix blocks from multiple peers in paranoid mode: reset first.
-                            p_state.generation = p_state.generation.wrapping_add(1);
-                            p_state.verifying = true;
-                            p_state.contributors.clear();
-                            for b in &mut p_state.blocks {
-                                *b = BlockState::Missing;
-                            }
-                            to_clear.push(piece_idx);
-                            continue;
+                        self.request_timeout
+                    };
+                    let num_blocks = p_state.blocks.len();
+                    let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
+                    for step in 0..num_blocks {
+                        if picked.len() >= max_requests {
+                            break;
                         }
-                        p_state.exclusive_peer = Some(peer_id);
-                        p_state.exclusive_last_progress = Some(now);
-                        p_state.exclusive_since = Some(now);
+                        let blk_idx = (start_blk + step) % num_blocks;
+                        let bstate = &mut p_state.blocks[blk_idx];
+                        let can_assign = match *bstate {
+                            BlockState::Missing => true,
+                            BlockState::InFlight {
+                                peer_id: holder,
+                                since,
+                                ..
+                            } => {
+                                !paranoid
+                                    && holder != peer_id
+                                    && now.duration_since(since) >= timeout
+                            }
+                            BlockState::Received => false,
+                        };
+                        if can_assign {
+                            let begin = (blk_idx * BLOCK_SIZE) as u32;
+                            let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
+                            let req = BlockRequest {
+                                piece: piece_idx as u32,
+                                begin,
+                                length,
+                            };
+                            if !peer_inflight.contains_key(&req) {
+                                *bstate = BlockState::InFlight {
+                                    peer_id,
+                                    since: now,
+                                    hedges: 0,
+                                    last_hedged: None,
+                                };
+                                picked.push(req);
+                            }
+                        }
                     }
                 }
+            };
 
-                let timeout = if prio == PiecePriority::Now {
-                    self.now_request_timeout
-                } else {
-                    self.request_timeout
-                };
-                let num_blocks = p_state.blocks.len();
-                let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
-                for step in 0..num_blocks {
+            // Phase 1A: Missing / timed-out blocks of PiecePriority::Now pieces.
+            assign_from_range(&mut st, 0..now_end, &mut picked, &mut to_clear);
+
+            // Phase 1B: Targeted straggler hedging on PiecePriority::Now pieces BEFORE moving
+            // to Next/Readahead. Strictly bounded to MAX_BLOCK_HEDGES=1 per block (and only for
+            // proven-slow holders or aged/endgame blocks) so 50+ peers never flood duplicate blocks.
+            if !paranoid && picked.len() < max_requests && now_end > 0 {
+                for pos in 0..now_end {
                     if picked.len() >= max_requests {
                         break;
                     }
-                    let blk_idx = (start_blk + step) % num_blocks;
-                    let bstate = &mut p_state.blocks[blk_idx];
-                    let can_assign = match *bstate {
-                        BlockState::Missing => true,
-                        BlockState::InFlight {
+                    let (_, piece_idx) = st.active_pieces[pos];
+                    if !peer_has.get(piece_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let p_len = self.meta.piece_len(piece_idx);
+                    let p_state = &mut st.pieces[piece_idx];
+                    if p_state.complete || p_state.verifying || p_state.exclusive_peer.is_some() {
+                        continue;
+                    }
+                    let remaining_blocks = p_state.blocks.len().saturating_sub(p_state.received_blocks);
+                    let in_endgame_tail = remaining_blocks <= NOW_ENDGAME_REMAINING_BLOCKS;
+                    let num_blocks = p_state.blocks.len();
+                    let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
+                    for step in 0..num_blocks {
+                        if picked.len() >= max_requests {
+                            break;
+                        }
+                        let blk_idx = (start_blk + step) % num_blocks;
+                        if let BlockState::InFlight {
                             peer_id: holder,
                             since,
-                        } => !paranoid && holder != peer_id && now.duration_since(since) >= timeout,
-                        BlockState::Received => false,
-                    };
-                    if can_assign {
-                        let begin = (blk_idx * BLOCK_SIZE) as u32;
-                        let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
-                        let req = BlockRequest {
-                            piece: piece_idx as u32,
-                            begin,
-                            length,
-                        };
-                        if !peer_inflight.contains_key(&req) {
-                            *bstate = BlockState::InFlight {
-                                peer_id,
-                                since: now,
+                            hedges,
+                            last_hedged,
+                        } = &mut p_state.blocks[blk_idx]
+                            && *holder != peer_id
+                        {
+                            let holder_bps = speeds.get(holder).copied().unwrap_or(0.0);
+                            let proven_slow_holder = peer_bps > 256_000.0
+                                && holder_bps > 0.0
+                                && holder_bps < peer_bps * 0.35;
+                            let unproven_holder = peer_bps > 256_000.0 && holder_bps == 0.0;
+                            let threshold = if proven_slow_holder {
+                                self.fast_hedge_after
+                            } else if in_endgame_tail {
+                                self.now_hedge_after
+                            } else if unproven_holder {
+                                UNPROVEN_HOLDER_HEDGE_AFTER
+                            } else {
+                                self.now_request_timeout
                             };
-                            picked.push(req);
+                            let eligible_age = now.duration_since(*since) >= threshold;
+                            let eligible_cap = *hedges < MAX_BLOCK_HEDGES
+                                || last_hedged.is_some_and(|t| {
+                                    now.duration_since(t) >= self.now_request_timeout
+                                });
+                            if !eligible_age || !eligible_cap {
+                                continue;
+                            }
+                            let begin = (blk_idx * BLOCK_SIZE) as u32;
+                            let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
+                            let req = BlockRequest {
+                                piece: piece_idx as u32,
+                                begin,
+                                length,
+                            };
+                            if !peer_inflight.contains_key(&req) && !picked.contains(&req) {
+                                *hedges = hedges.saturating_add(1);
+                                *last_hedged = Some(now);
+                                picked.push(req);
+                            }
                         }
                     }
                 }
             }
 
-            // Pass 2 (Endgame / hedging): disabled in paranoid mode so each piece stays single-peer.
+            // Phase 1C: Missing / timed-out blocks of Next / Readahead / High / Normal pieces.
+            let total_active = st.active_pieces.len();
+            assign_from_range(&mut st, now_end..total_active, &mut picked, &mut to_clear);
+
+            // Phase 2 (Endgame): when no Missing blocks remain in the active window, hedge
+            // remaining InFlight blocks of the top 2 active pieces (bounded by MAX_BLOCK_HEDGES).
             if !paranoid && picked.len() < max_requests {
-                let peer_bps = self
-                    .peer_speeds
-                    .lock()
-                    .get(&peer_id)
-                    .copied()
-                    .unwrap_or(0.0);
-                for &(prio, piece_idx) in candidates.iter().take(2) {
+                let top_n = total_active.min(2);
+                for pos in 0..top_n {
                     if picked.len() >= max_requests {
                         break;
                     }
+                    let (_, piece_idx) = st.active_pieces[pos];
+                    if !peer_has.get(piece_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
                     let p_len = self.meta.piece_len(piece_idx);
-                    let p_state = &guard[piece_idx];
-                    if p_state.exclusive_peer.is_some() {
+                    let p_state = &mut st.pieces[piece_idx];
+                    if p_state.complete || p_state.verifying || p_state.exclusive_peer.is_some() {
                         continue;
                     }
                     let num_blocks = p_state.blocks.len();
                     let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
-                    let hedge_pass = if prio == PiecePriority::Now { 2 } else { 1 };
-                    for pass in 0..hedge_pass {
-                        for step in 0..num_blocks {
-                            if picked.len() >= max_requests {
-                                break;
+                    for step in 0..num_blocks {
+                        if picked.len() >= max_requests {
+                            break;
+                        }
+                        let blk_idx = (start_blk + step) % num_blocks;
+                        if let BlockState::InFlight {
+                            peer_id: holder,
+                            since,
+                            hedges,
+                            last_hedged,
+                        } = &mut p_state.blocks[blk_idx]
+                            && *holder != peer_id
+                        {
+                            if now.duration_since(*since) < self.now_hedge_after {
+                                continue;
                             }
-                            let blk_idx = (start_blk + step) % num_blocks;
-                            if let BlockState::InFlight {
-                                peer_id: holder,
-                                since,
-                            } = p_state.blocks[blk_idx]
-                                && holder != peer_id
-                            {
-                                let holder_bps =
-                                    if prio == PiecePriority::Now && peer_bps > 256_000.0 {
-                                        self.peer_speeds
-                                            .lock()
-                                            .get(&holder)
-                                            .copied()
-                                            .unwrap_or(0.0)
-                                    } else {
-                                        f64::MAX
-                                    };
-                                let threshold = if prio == PiecePriority::Now
-                                    && peer_bps > 256_000.0
-                                    && holder_bps < peer_bps * 0.35
-                                {
-                                    self.fast_hedge_after
-                                } else {
-                                    self.now_hedge_after
-                                };
-                                let old_enough = now.duration_since(since) >= threshold;
-                                if prio == PiecePriority::Now && pass == 0 && !old_enough {
-                                    continue;
-                                }
-                                if prio == PiecePriority::Now && pass == 1 && old_enough {
-                                    continue;
-                                }
-                                let begin = (blk_idx * BLOCK_SIZE) as u32;
-                                let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
-                                let req = BlockRequest {
-                                    piece: piece_idx as u32,
-                                    begin,
-                                    length,
-                                };
-                                if !peer_inflight.contains_key(&req) && !picked.contains(&req) {
-                                    picked.push(req);
-                                }
+                            let eligible_cap = *hedges < MAX_BLOCK_HEDGES
+                                || last_hedged.is_some_and(|t| {
+                                    now.duration_since(t) >= self.now_request_timeout
+                                });
+                            if !eligible_cap {
+                                continue;
+                            }
+                            let begin = (blk_idx * BLOCK_SIZE) as u32;
+                            let length = (p_len - blk_idx * BLOCK_SIZE).min(BLOCK_SIZE) as u32;
+                            let req = BlockRequest {
+                                piece: piece_idx as u32,
+                                begin,
+                                length,
+                            };
+                            if !peer_inflight.contains_key(&req) && !picked.contains(&req) {
+                                *hedges = hedges.saturating_add(1);
+                                *last_hedged = Some(now);
+                                picked.push(req);
                             }
                         }
                     }
                 }
+            }
+
+            for &pid in &to_clear {
+                st.sync_active_piece(pid);
             }
         }
 
@@ -593,19 +777,20 @@ impl PieceScheduler {
         let mut to_clear: Vec<usize> = Vec::new();
         let mut released = false;
         {
-            let mut guard = self.state.lock();
-            for (pid, p) in guard.iter_mut().enumerate() {
-                if p.complete || p.verifying {
-                    continue;
-                }
-                if p.exclusive_peer == Some(peer_id) {
-                    p.exclusive_peer = None;
-                    p.exclusive_last_progress = None;
-                    p.exclusive_since = None;
-                    released = true;
-                    if paranoid {
+            let mut st = self.state.lock();
+            if paranoid {
+                for (pid, p) in st.pieces.iter_mut().enumerate() {
+                    if p.complete || p.verifying {
+                        continue;
+                    }
+                    if p.exclusive_peer == Some(peer_id) {
+                        p.exclusive_peer = None;
+                        p.exclusive_last_progress = None;
+                        p.exclusive_since = None;
+                        released = true;
                         p.generation = p.generation.wrapping_add(1);
                         p.verifying = true;
+                        p.received_blocks = 0;
                         p.contributors.clear();
                         for b in &mut p.blocks {
                             *b = BlockState::Missing;
@@ -613,17 +798,45 @@ impl PieceScheduler {
                         to_clear.push(pid);
                         continue;
                     }
-                }
-                for b in &mut p.blocks {
-                    if let BlockState::InFlight {
-                        peer_id: holder, ..
-                    } = *b
-                        && holder == peer_id
-                    {
-                        *b = BlockState::Missing;
-                        released = true;
+                    for b in &mut p.blocks {
+                        if let BlockState::InFlight {
+                            peer_id: holder, ..
+                        } = *b
+                            && holder == peer_id
+                        {
+                            *b = BlockState::Missing;
+                            released = true;
+                        }
                     }
                 }
+            } else {
+                // Fast path: non-active pieces already have all InFlight blocks cleared on priority=None.
+                let active_ids: Vec<usize> = st.active_pieces.iter().map(|&(_, pid)| pid).collect();
+                for pid in active_ids {
+                    let p = &mut st.pieces[pid];
+                    if p.complete || p.verifying {
+                        continue;
+                    }
+                    if p.exclusive_peer == Some(peer_id) {
+                        p.exclusive_peer = None;
+                        p.exclusive_last_progress = None;
+                        p.exclusive_since = None;
+                        released = true;
+                    }
+                    for b in &mut p.blocks {
+                        if let BlockState::InFlight {
+                            peer_id: holder, ..
+                        } = *b
+                            && holder == peer_id
+                        {
+                            *b = BlockState::Missing;
+                            released = true;
+                        }
+                    }
+                }
+            }
+            for &pid in &to_clear {
+                st.sync_active_piece(pid);
             }
         }
         self.clear_pieces_safely(to_clear);
@@ -669,8 +882,8 @@ impl PieceScheduler {
 
         let block_idx = off / BLOCK_SIZE;
         let piece_gen = {
-            let guard = self.state.lock();
-            let Some(p) = guard.get(idx) else {
+            let st = self.state.lock();
+            let Some(p) = st.pieces.get(idx) else {
                 return None;
             };
             if p.complete
@@ -691,8 +904,8 @@ impl PieceScheduler {
         }
 
         let all_received = {
-            let mut guard = self.state.lock();
-            let Some(p) = guard.get_mut(idx) else {
+            let mut st = self.state.lock();
+            let Some(p) = st.pieces.get_mut(idx) else {
                 return None;
             };
             if p.generation != piece_gen
@@ -707,15 +920,19 @@ impl PieceScheduler {
                 .bytes_read_useful_data
                 .fetch_add(data.len() as i64, Ordering::Relaxed);
             self.stats.chunks_read_useful.fetch_add(1, Ordering::Relaxed);
-            if let Some(slot) = p.blocks.get_mut(block_idx) {
+            if let Some(slot) = p.blocks.get_mut(block_idx)
+                && *slot != BlockState::Received
+            {
                 *slot = BlockState::Received;
+                p.received_blocks += 1;
             }
             p.contributors.insert(peer_id);
             if p.exclusive_peer == Some(peer_id) {
                 p.exclusive_last_progress = Some(Instant::now());
             }
-            if !p.complete && !p.verifying && p.blocks.iter().all(|b| *b == BlockState::Received) {
+            if !p.complete && !p.verifying && p.received_blocks == p.blocks.len() {
                 p.verifying = true;
+                st.sync_active_piece(idx);
                 true
             } else {
                 false
@@ -726,17 +943,17 @@ impl PieceScheduler {
             return None;
         }
 
-        // Verify SHA-1 hash of the full piece while `verifying == true` blocks concurrent writes/resets.
-        let piece_data = self.cache.get_piece(idx).and_then(|p| p.read_full());
-        let valid = piece_data
-            .as_deref()
-            .is_some_and(|buf| self.meta.verify_piece(idx, buf));
+        // Verify SHA-1 hash in-place (zero 4-16 MiB copy in RAM mode) while `verifying == true`.
+        let valid = self
+            .cache
+            .get_piece(idx)
+            .is_some_and(|p| p.verify_with(|buf| self.meta.verify_piece(idx, buf)));
 
         if valid {
             self.stats.pieces_dirtied_good.fetch_add(1, Ordering::Relaxed);
             {
-                let mut guard = self.state.lock();
-                if let Some(p) = guard.get_mut(idx) {
+                let mut st = self.state.lock();
+                if let Some(p) = st.pieces.get_mut(idx) {
                     p.complete = true;
                     p.verifying = false;
                     p.exclusive_peer = None;
@@ -744,6 +961,7 @@ impl PieceScheduler {
                     p.exclusive_since = None;
                     p.contributors.clear();
                 }
+                st.sync_active_piece(idx);
             }
             let exited_paranoid = {
                 let mut ps = self.paranoid_state.lock();
@@ -768,8 +986,8 @@ impl PieceScheduler {
                     "exiting paranoid mode for {} after clean piece streak",
                     self.meta.info_hash
                 );
-                let mut guard = self.state.lock();
-                for p in guard.iter_mut() {
+                let mut st = self.state.lock();
+                for p in st.pieces.iter_mut() {
                     p.exclusive_peer = None;
                     p.exclusive_last_progress = None;
                     p.exclusive_since = None;
@@ -785,27 +1003,30 @@ impl PieceScheduler {
             );
             self.stats.pieces_dirtied_bad.fetch_add(1, Ordering::Relaxed);
             {
-                let mut guard = self.state.lock();
-                if let Some(p) = guard.get_mut(idx) {
+                let mut st = self.state.lock();
+                if let Some(p) = st.pieces.get_mut(idx) {
                     p.generation = p.generation.wrapping_add(1);
                 }
             }
             self.cache.release_piece_keep_priority(idx);
             let contribs: Vec<u64> = {
-                let mut guard = self.state.lock();
-                let Some(p) = guard.get_mut(idx) else {
+                let mut st = self.state.lock();
+                let Some(p) = st.pieces.get_mut(idx) else {
                     return None;
                 };
                 p.generation = p.generation.wrapping_add(1);
                 p.complete = false;
                 p.verifying = false;
+                p.received_blocks = 0;
                 p.exclusive_peer = None;
                 p.exclusive_last_progress = None;
                 p.exclusive_since = None;
                 for b in &mut p.blocks {
                     *b = BlockState::Missing;
                 }
-                p.contributors.drain().collect()
+                let out = p.contributors.drain().collect();
+                st.sync_active_piece(idx);
+                out
             };
 
             {
@@ -893,6 +1114,11 @@ impl MetadataAssembler {
         self.inner.lock().completed.is_some()
     }
 
+    /// Releases an in-flight metadata piece request (e.g. on BEP 9 `Reject`) so another peer can retry immediately.
+    pub fn release_piece(&self, piece: u32) {
+        self.inner.lock().requested.remove(&piece);
+    }
+
     pub fn next_piece_to_request(&self) -> Option<u32> {
         let mut st = self.inner.lock();
         if st.completed.is_some() {
@@ -973,6 +1199,17 @@ mod tests {
     use crate::link::parse_from_bytes;
 
     #[test]
+    fn metadata_assembler_release_piece_allows_immediate_retry() {
+        let asm = MetadataAssembler::new(InfoHash([0xAB; 20]));
+        asm.set_total_size(BLOCK_SIZE * 2);
+        assert_eq!(asm.next_piece_to_request(), Some(0));
+        assert_eq!(asm.next_piece_to_request(), Some(1));
+        assert_eq!(asm.next_piece_to_request(), None);
+        asm.release_piece(0);
+        assert_eq!(asm.next_piece_to_request(), Some(0));
+    }
+
+    #[test]
     fn paranoid_exit_clears_exclusive_peer_and_unblocks_piece() {
         let piece_len = 2 * BLOCK_SIZE;
         let num_pieces = 8;
@@ -1009,7 +1246,7 @@ mod tests {
         has_only_7[7] = true;
         let picked = sched.pick_blocks(10, &has_only_7, &HashMap::new(), 2);
         assert_eq!(picked.len(), 2);
-        assert_eq!(sched.state.lock()[7].exclusive_peer, Some(10));
+        assert_eq!(sched.state.lock().pieces[7].exclusive_peer, Some(10));
 
         // Age `last_fail_at` past the quiet window so completing 6 clean pieces exits paranoid mode.
         sched.paranoid_state.lock().last_fail_at =
@@ -1034,7 +1271,7 @@ mod tests {
 
         assert!(!sched.is_paranoid(), "should have exited paranoid mode");
         assert_eq!(
-            sched.state.lock()[7].exclusive_peer,
+            sched.state.lock().pieces[7].exclusive_peer,
             None,
             "exiting paranoid mode must clear exclusive_peer on incomplete pieces"
         );
@@ -1060,5 +1297,179 @@ mod tests {
             wasted_before,
             "blocks for piece 7 must not be rejected as wasted after paranoid exit"
         );
+    }
+
+    #[test]
+    fn now_straggler_hedges_before_readahead_and_caps_concurrent_hedges() {
+        let piece_len = 2 * BLOCK_SIZE;
+        let num_pieces = 4;
+        let payload = vec![0x7Au8; piece_len * num_pieces];
+        let tbytes =
+            build_single_file_torrent_bytes("hedge_now.mkv", &payload, piece_len as u32, None);
+        let spec = parse_from_bytes(&tbytes).unwrap();
+        let meta = Arc::new(
+            TorrentMetaInfo::from_info_bytes(spec.info_bytes.unwrap(), Some(spec.info_hash))
+                .unwrap(),
+        );
+        let cfg = BtConfig {
+            cache_size: 4 << 20,
+            ..Default::default()
+        };
+        let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
+        let stats = Arc::new(TorrentStats::default());
+        let sched = PieceScheduler::new(meta, cache, stats);
+
+        sched.set_piece_priority(0, PiecePriority::Now);
+        sched.set_piece_priority(1, PiecePriority::Next);
+        sched.set_piece_priority(2, PiecePriority::Readahead);
+        let has_all = vec![true; num_pieces];
+
+        // Slow peer 1 grabs both blocks of Now piece 0.
+        sched.report_peer_speed(1, 50_000.0);
+        let slow_picked = sched.pick_blocks(1, &has_all, &HashMap::new(), 2);
+        assert_eq!(slow_picked.len(), 2);
+        assert!(slow_picked.iter().all(|b| b.piece == 0));
+
+        // Age piece 0 blocks past fast_hedge_after (200ms) but below now_request_timeout (1500ms).
+        {
+            let mut st = sched.state.lock();
+            let old = Instant::now() - Duration::from_millis(250);
+            for b in &mut st.pieces[0].blocks {
+                if let BlockState::InFlight { since, .. } = b {
+                    *since = old;
+                }
+            }
+        }
+
+        // Fast peer 2 MUST hedge piece 0 BEFORE touching Next/Readahead piece 1/2!
+        sched.report_peer_speed(2, 2_000_000.0);
+        let fast2_picked = sched.pick_blocks(2, &has_all, &HashMap::new(), 2);
+        assert_eq!(fast2_picked.len(), 2);
+        assert!(
+            fast2_picked.iter().all(|b| b.piece == 0),
+            "fast peer should hedge Now stragglers before Readahead, got {fast2_picked:?}"
+        );
+
+        // Fast peer 3 must NOT pile a 2nd hedge on piece 0 (MAX_BLOCK_HEDGES = 1);
+        // it should move on to piece 1 (Next) to prevent duplicate-block storms across 50+ peers.
+        sched.report_peer_speed(3, 2_000_000.0);
+        let fast3_picked = sched.pick_blocks(3, &has_all, &HashMap::new(), 2);
+        assert_eq!(fast3_picked.len(), 2);
+        assert!(
+            fast3_picked.iter().all(|b| b.piece == 1),
+            "3rd peer should respect MAX_BLOCK_HEDGES=1 and move to Next piece 1, got {fast3_picked:?}"
+        );
+    }
+
+    #[test]
+    fn unproven_zero_speed_holder_hedges_before_now_timeout() {
+        // Large piece (> NOW_ENDGAME_REMAINING_BLOCKS) where an unproven peer (ewma_bps == 0)
+        // grabs blocks and stalls; a proven fast peer must NOT hedge at 350ms (normal WAN RTT)
+        // but MUST hedge at 750ms (>= 700ms UNPROVEN_HOLDER_HEDGE_AFTER, << 1500ms timeout).
+        let piece_len = 64 * BLOCK_SIZE;
+        let payload = vec![0x55u8; piece_len * 2];
+        let tbytes = build_single_file_torrent_bytes("unproven.mkv", &payload, piece_len as u32, None);
+        let spec = parse_from_bytes(&tbytes).unwrap();
+        let meta = Arc::new(
+            TorrentMetaInfo::from_info_bytes(spec.info_bytes.unwrap(), Some(spec.info_hash))
+                .unwrap(),
+        );
+        let cfg = BtConfig {
+            cache_size: 4 << 20,
+            ..Default::default()
+        };
+        let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
+        let stats = Arc::new(TorrentStats::default());
+        let sched = PieceScheduler::new(meta, cache, stats);
+
+        sched.set_piece_priority(0, PiecePriority::Now);
+        sched.set_piece_priority(1, PiecePriority::Readahead);
+        let has_all = vec![true; 2];
+
+        // Peer 1 has NOT reported any speed yet (holder_bps == 0.0) and grabs all 64 blocks.
+        let picked1 = sched.pick_blocks(1, &has_all, &HashMap::new(), 64);
+        assert_eq!(picked1.len(), 64);
+
+        // At 350ms (normal WAN RTT), fast peer 2 must NOT wastefully duplicate peer 1's blocks.
+        {
+            let mut st = sched.state.lock();
+            let recent = Instant::now() - Duration::from_millis(350);
+            for b in &mut st.pieces[0].blocks {
+                if let BlockState::InFlight { since, .. } = b {
+                    *since = recent;
+                }
+            }
+        }
+        sched.report_peer_speed(2, 2_000_000.0);
+        let picked_early = sched.pick_blocks(2, &has_all, &HashMap::new(), 16);
+        assert!(picked_early.iter().all(|b| b.piece == 1));
+
+        // At 750ms (>= 700ms UNPROVEN_HOLDER_HEDGE_AFTER, << 1500ms timeout), fast peer 2 hedges Now piece 0.
+        {
+            let mut st = sched.state.lock();
+            let stale = Instant::now() - Duration::from_millis(750);
+            for b in &mut st.pieces[0].blocks {
+                if let BlockState::InFlight { since, .. } = b {
+                    *since = stale;
+                }
+            }
+        }
+        let picked2 = sched.pick_blocks(2, &has_all, &HashMap::new(), 16);
+        assert_eq!(picked2.len(), 16);
+        assert!(picked2.iter().all(|b| b.piece == 0));
+    }
+
+    #[test]
+    fn collect_and_release_stale_blocks_batches_completed_and_timed_out() {
+        let piece_len = 2 * BLOCK_SIZE;
+        let payload = vec![0x33u8; piece_len * 2];
+        let tbytes =
+            build_single_file_torrent_bytes("stale_batch.mkv", &payload, piece_len as u32, None);
+        let spec = parse_from_bytes(&tbytes).unwrap();
+        let meta = Arc::new(
+            TorrentMetaInfo::from_info_bytes(spec.info_bytes.unwrap(), Some(spec.info_hash))
+                .unwrap(),
+        );
+        let cfg = BtConfig::default();
+        let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
+        let stats = Arc::new(TorrentStats::default());
+        let sched = PieceScheduler::new(meta, cache, stats);
+
+        sched.set_piece_priority(0, PiecePriority::Now);
+        sched.set_piece_priority(1, PiecePriority::Next);
+
+        // Assign piece 1 block 0 to peer 1 so timeout release restores it to Missing.
+        let has_only_1 = vec![false, true];
+        let assigned = sched.pick_blocks(1, &has_only_1, &HashMap::new(), 1);
+        assert_eq!(assigned.len(), 1);
+
+        let now = Instant::now();
+        let mut inflight = HashMap::new();
+        let r_done = BlockRequest {
+            piece: 0,
+            begin: 0,
+            length: BLOCK_SIZE as u32,
+        };
+        let r_timeout = assigned[0];
+        let r_fresh = BlockRequest {
+            piece: 1,
+            begin: BLOCK_SIZE as u32,
+            length: BLOCK_SIZE as u32,
+        };
+        inflight.insert(r_done, now);
+        inflight.insert(r_timeout, now - Duration::from_secs(10));
+        inflight.insert(r_fresh, now);
+
+        // Complete r_done block so it becomes stale.
+        assert_eq!(
+            sched.on_block_received(1, 0, 0, &payload[..BLOCK_SIZE]),
+            None
+        );
+
+        let stale = sched.collect_and_release_stale_blocks(1, &inflight, now, Duration::from_secs(6));
+        assert_eq!(stale.len(), 2);
+        assert!(stale.contains(&(r_done, false)));
+        assert!(stale.contains(&(r_timeout, true)));
+        assert_eq!(sched.state.lock().pieces[1].blocks[0], BlockState::Missing);
     }
 }

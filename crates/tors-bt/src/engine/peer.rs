@@ -7,7 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,14 @@ const MAX_INFLIGHT_REQUESTS: usize = 128;
 const MIN_INFLIGHT_REQUESTS: usize = 8;
 const INITIAL_INFLIGHT_REQUESTS: usize = 16;
 const INFLIGHT_CANCEL_TIMEOUT: Duration = Duration::from_secs(6);
-const CHOKE_EVICT_AFTER: Duration = Duration::from_secs(30);
-const SNUB_EVICT_AFTER: Duration = Duration::from_secs(15);
+const CHOKE_EVICT_AFTER: Duration = Duration::from_secs(20);
+const IDLE_CHOKE_EVICT_AFTER: Duration = Duration::from_secs(45);
+const SNUB_EVICT_AFTER: Duration = Duration::from_secs(10);
+const HARD_SNUB_EVICT_AFTER: Duration = Duration::from_secs(15);
+const MAX_BUFFERED_FRAME_BURST: usize = 8;
+/// Read buffer sized for ~4 pipelined 16 KiB Piece frames per recv() syscall so
+/// `try_next_buffered()` bursts work without 4 KiB + 12 KiB split syscalls.
+const FRAME_READ_BUFFER_CAP: usize = 64 * 1024;
 const MAX_FRAME_LEN: usize = 2 * 1024 * 1024;
 const CLIENT_VERSION: &str = "qBittorrent/4.3.9";
 
@@ -101,7 +107,24 @@ pub struct FrameReader {
 impl FrameReader {
     pub fn new() -> Self {
         Self {
-            buf: BytesMut::with_capacity(BLOCK_SIZE + 64),
+            buf: BytesMut::with_capacity(FRAME_READ_BUFFER_CAP),
+        }
+    }
+
+    /// Non-blocking pop of a complete frame already buffered in `self.buf`.
+    pub fn try_next_buffered(&mut self) -> Option<Result<(usize, Bytes)>> {
+        if self.buf.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
+        if len > MAX_FRAME_LEN {
+            return Some(Err(anyhow::anyhow!("peer sent oversized frame: {len} bytes")));
+        }
+        let total = 4 + len;
+        if self.buf.len() >= total {
+            Some(Ok((len, self.buf.split_to(total).freeze())))
+        } else {
+            None
         }
     }
 
@@ -112,20 +135,17 @@ impl FrameReader {
         stream: &mut S,
     ) -> Result<(usize, Bytes)> {
         loop {
+            if let Some(res) = self.try_next_buffered() {
+                return res;
+            }
             if self.buf.len() >= 4 {
                 let len = u32::from_be_bytes(self.buf[0..4].try_into().unwrap()) as usize;
-                if len > MAX_FRAME_LEN {
-                    bail!("peer sent oversized frame: {len} bytes");
-                }
-                let total = 4 + len;
-                if self.buf.len() >= total {
-                    return Ok((len, self.buf.split_to(total).freeze()));
-                }
+                let total = (4 + len).max(FRAME_READ_BUFFER_CAP);
                 if self.buf.capacity() < total {
                     self.buf.reserve(total - self.buf.len());
                 }
-            } else if self.buf.capacity() < 4096 {
-                self.buf.reserve(4096);
+            } else if self.buf.capacity() < FRAME_READ_BUFFER_CAP {
+                self.buf.reserve(FRAME_READ_BUFFER_CAP - self.buf.len());
             }
 
             let n = stream.read_buf(&mut self.buf).await?;
@@ -166,10 +186,21 @@ pub struct PeerContext {
 
 /// Performs BitTorrent handshake and runs the peer wire session until disconnect or cancel.
 pub async fn run_peer_session(
+    stream: PeerStream,
+    remote_addr: SocketAddr,
+    pre_read_handshake: Option<Handshake>,
+    ctx: PeerContext,
+) -> Result<()> {
+    run_peer_session_tracked(stream, remote_addr, pre_read_handshake, ctx, None).await
+}
+
+/// Same as `run_peer_session`, optionally counting valid peer wire messages received on this connection.
+pub(crate) async fn run_peer_session_tracked(
     mut stream: PeerStream,
     remote_addr: SocketAddr,
     pre_read_handshake: Option<Handshake>,
     ctx: PeerContext,
+    peer_msgs_in: Option<&AtomicU64>,
 ) -> Result<()> {
     let mut hs_buf = [0u8; 68];
     let mut our_hs = Handshake::new(ctx.info_hash.to_id20(), Id20::new(ctx.our_peer_id));
@@ -187,7 +218,7 @@ pub async fn run_peer_session(
         stream.write_all(&hs_buf).await?;
         stream.flush().await?;
         let mut peer_buf = [0u8; 68];
-        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut peer_buf))
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut peer_buf))
             .await
             .map_err(|_| anyhow::anyhow!("handshake timeout with {remote_addr}"))??;
         let (h, _) = Handshake::deserialize(&peer_buf)
@@ -201,6 +232,9 @@ pub async fn run_peer_session(
     if peer_hs.peer_id.0 == ctx.our_peer_id {
         bail!("self-connection to {remote_addr}");
     }
+    if let Some(cnt) = peer_msgs_in {
+        cnt.fetch_add(1, Ordering::Relaxed);
+    }
 
     ctx.stats.active_peers.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
@@ -212,8 +246,21 @@ pub async fn run_peer_session(
     struct ActiveGuard {
         stats: Arc<TorrentStats>,
         was_seeder: bool,
+        was_unchoked: bool,
         sched: Option<Arc<PieceScheduler>>,
         peer_id_num: u64,
+    }
+    impl ActiveGuard {
+        fn set_unchoked(&mut self, unchoked: bool) {
+            if self.was_unchoked != unchoked {
+                self.was_unchoked = unchoked;
+                if unchoked {
+                    self.stats.unchoked_peers.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.stats.unchoked_peers.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
     impl HasSeederFlag for ActiveGuard {
         fn is_seeder(&self) -> bool {
@@ -232,6 +279,9 @@ pub async fn run_peer_session(
             if self.was_seeder {
                 self.stats.connected_seeders.fetch_sub(1, Ordering::Relaxed);
             }
+            if self.was_unchoked {
+                self.stats.unchoked_peers.fetch_sub(1, Ordering::Relaxed);
+            }
             if let Some(ref s) = self.sched {
                 s.release_peer_inflight(self.peer_id_num);
                 s.unregister_peer(self.peer_id_num);
@@ -246,6 +296,7 @@ pub async fn run_peer_session(
     let mut active_guard = ActiveGuard {
         stats: Arc::clone(&ctx.stats),
         was_seeder: false,
+        was_unchoked: false,
         sched: initial_sched,
         peer_id_num: ctx.peer_id_num,
     };
@@ -296,6 +347,8 @@ pub async fn run_peer_session(
     let mut last_useful_block_at = Instant::now();
     let mut choked_since: Option<Instant> = Some(Instant::now());
     let mut timed_out_cancels: u64 = 0;
+    let mut last_cancel_work_ver: Option<u64> = None;
+    let mut last_cancel_scan = Instant::now();
 
     let mut have_rx = ctx.have_tx.subscribe();
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(90));
@@ -379,44 +432,49 @@ pub async fn run_peer_session(
                 }
             }
 
-            // Evict useless/snubbed/long-choked peers when healthy candidates are waiting.
-            if ctx.connections_limit > 0
-                && ctx.stats.pending_peers.load(Ordering::Relaxed) > 0
-                && (ctx.stats.active_peers.load(Ordering::Relaxed) as usize)
-                    >= (ctx.connections_limit * 9) / 10
-            {
-                let choked_too_long = choked_since
-                    .is_some_and(|t| now.duration_since(t) >= CHOKE_EVICT_AFTER);
-                let snubbed = am_interested
-                    && !peer_choking
-                    && timed_out_cancels > 0
-                    && now.duration_since(last_useful_block_at) >= SNUB_EVICT_AFTER;
-                if choked_too_long || snubbed {
-                    tracing::debug!(
-                        "evicting {} peer {remote_addr} to free slot for pending peers",
-                        if choked_too_long { "choked" } else { "snubbed" }
-                    );
-                    return Ok(());
-                }
+            // Evict snubbed peers (which poison Now seeks) and long-choked peers when candidates wait.
+            let active_now = ctx.stats.active_peers.load(Ordering::Relaxed) as usize;
+            let has_pending = ctx.stats.pending_peers.load(Ordering::Relaxed) > 0;
+            let near_limit =
+                ctx.connections_limit > 0 && active_now >= (ctx.connections_limit * 9) / 10;
+            let snubbed = am_interested
+                && !peer_choking
+                && timed_out_cancels > 0
+                && now.duration_since(last_useful_block_at)
+                    >= if has_pending {
+                        SNUB_EVICT_AFTER
+                    } else {
+                        HARD_SNUB_EVICT_AFTER
+                    };
+            let choked_too_long = has_pending
+                && choked_since.is_some_and(|t| {
+                    let age = now.duration_since(t);
+                    (near_limit && age >= CHOKE_EVICT_AFTER)
+                        || (active_now >= 30 && age >= IDLE_CHOKE_EVICT_AFTER)
+                });
+            if choked_too_long || snubbed {
+                tracing::debug!(
+                    "evicting {} peer {remote_addr} to free slot for healthier peers",
+                    if choked_too_long { "choked" } else { "snubbed" }
+                );
+                return Ok(());
             }
 
             write_batch.clear();
-            if !peer_inflight.is_empty() {
-                let to_cancel: Vec<(BlockRequest, bool)> = peer_inflight
-                    .iter()
-                    .filter_map(|(req, sent_at)| {
-                        let stale = sched.should_cancel_block(req);
-                        let timed_out = now.duration_since(*sent_at) >= INFLIGHT_CANCEL_TIMEOUT;
-                        if stale || timed_out {
-                            Some((*req, timed_out && !stale))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+            if !peer_inflight.is_empty()
+                && (last_cancel_work_ver != work_ver
+                    || now.duration_since(last_cancel_scan) >= Duration::from_millis(150))
+            {
+                last_cancel_work_ver = work_ver;
+                last_cancel_scan = now;
+                let to_cancel = sched.collect_and_release_stale_blocks(
+                    ctx.peer_id_num,
+                    &peer_inflight,
+                    now,
+                    INFLIGHT_CANCEL_TIMEOUT,
+                );
                 for (req, was_timeout) in to_cancel {
                     peer_inflight.remove(&req);
-                    sched.release_single_block(ctx.peer_id_num, &req);
                     if was_timeout {
                         timed_out_cancels += 1;
                     }
@@ -442,7 +500,7 @@ pub async fn run_peer_session(
                 let target_depth = if ewma_bps <= 0.0 {
                     INITIAL_INFLIGHT_REQUESTS.min(cap)
                 } else {
-                    (((ewma_bps * 0.15) / (BLOCK_SIZE as f64)).round() as usize)
+                    (((ewma_bps * 0.22) / (BLOCK_SIZE as f64)).round() as usize)
                         .clamp(MIN_INFLIGHT_REQUESTS, cap)
                 };
                 let avail_slots = target_depth.saturating_sub(peer_inflight.len());
@@ -509,271 +567,308 @@ pub async fn run_peer_session(
                 continue;
             }
             res = frame_reader.next_frame(&mut stream) => {
-                let (len, frame_buf) = res?;
-                if len == 0 {
-                    // KeepAlive
-                    continue;
-                }
-                let msg_id = frame_buf[4];
-                // Handle BEP 5 DHT Port (msg_id == 9) and BEP 6 Fast extension (13..=17) directly.
-                match msg_id {
-                    9 if len == 3 => {
-                        // BEP 5 DHT Port message: ignore cleanly (no log spam).
-                        continue;
-                    }
-                    14 if len == 1 => {
-                        // HaveAll
-                        peer_have_all = true;
-                        for slot in &mut peer_has {
-                            *slot = true;
-                        }
-                        update_seeder_flag(&peer_has, &mut active_guard);
-                        continue;
-                    }
-                    15 if len == 1 => {
-                        // HaveNone
-                        peer_have_all = false;
-                        for slot in &mut peer_has {
-                            *slot = false;
-                        }
-                        continue;
-                    }
-                    16 if len == 13 => {
-                        // RejectRequest
-                        let idx = u32::from_be_bytes(frame_buf[5..9].try_into().unwrap());
-                        let begin = u32::from_be_bytes(frame_buf[9..13].try_into().unwrap());
-                        let length = u32::from_be_bytes(frame_buf[13..17].try_into().unwrap());
-                        let req = BlockRequest {
-                            piece: idx,
-                            begin,
-                            length,
+                let mut current_frame = Some(res?);
+                let mut burst_count = 0usize;
+                while let Some((len, frame_buf)) = current_frame.take() {
+                    burst_count += 1;
+                    let mut stop_burst = false;
+                    if len == 0 {
+                        // KeepAlive
+                    } else {
+                        let msg_id = frame_buf[4];
+                        // Handle BEP 5 DHT Port (msg_id == 9) and BEP 6 Fast extension (13..=17) directly.
+                        let fast_handled = match msg_id {
+                            9 if len == 3 => true,
+                            14 if len == 1 => {
+                                // HaveAll
+                                peer_have_all = true;
+                                for slot in &mut peer_has {
+                                    *slot = true;
+                                }
+                                update_seeder_flag(&peer_has, &mut active_guard);
+                                true
+                            }
+                            15 if len == 1 => {
+                                // HaveNone
+                                peer_have_all = false;
+                                for slot in &mut peer_has {
+                                    *slot = false;
+                                }
+                                true
+                            }
+                            16 if len == 13 => {
+                                // RejectRequest
+                                let idx = u32::from_be_bytes(frame_buf[5..9].try_into().unwrap());
+                                let begin = u32::from_be_bytes(frame_buf[9..13].try_into().unwrap());
+                                let length = u32::from_be_bytes(frame_buf[13..17].try_into().unwrap());
+                                let req = BlockRequest {
+                                    piece: idx,
+                                    begin,
+                                    length,
+                                };
+                                peer_inflight.remove(&req);
+                                if let Some(ref sched) = active_guard.sched {
+                                    sched.release_single_block(ctx.peer_id_num, &req);
+                                }
+                                true
+                            }
+                            13 | 17 => true,
+                            _ => false,
                         };
-                        peer_inflight.remove(&req);
-                        if let Some(ref sched) = active_guard.sched {
-                            sched.release_single_block(ctx.peer_id_num, &req);
-                        }
-                        continue;
-                    }
-                    13 | 17 => {
-                        // SuggestPiece / AllowedFast: ignore safely
-                        continue;
-                    }
-                    _ => {}
-                }
 
-                let (msg, _) = match Message::deserialize(&frame_buf[..4 + len], &[]) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::debug!("peer {remote_addr} message parse error: {e}");
-                        continue;
-                    }
-                };
-
-                match msg {
-                    Message::KeepAlive => {}
-                    Message::Choke => {
-                        peer_choking = true;
-                        choked_since.get_or_insert_with(Instant::now);
-                        peer_inflight.clear();
-                        if let Some(ref sched) = active_guard.sched {
-                            sched.release_peer_inflight(ctx.peer_id_num);
-                        }
-                    }
-                    Message::Unchoke => {
-                        peer_choking = false;
-                        choked_since = None;
-                        last_useful_block_at = Instant::now();
-                    }
-                    Message::Interested | Message::NotInterested => {}
-                    Message::Have(piece_idx) => {
-                        if let Some(slot) = peer_has.get_mut(piece_idx as usize) {
-                            *slot = true;
-                            update_seeder_flag(&peer_has, &mut active_guard);
-                        } else {
-                            pending_haves.push(piece_idx);
-                        }
-                    }
-                    Message::Bitfield(bf) => {
-                        if peer_has.is_empty() {
-                            peer_raw_bitfield = Some(bf.0.to_vec());
-                        } else {
-                            apply_bitfield(bf.0, &mut peer_has);
-                            update_seeder_flag(&peer_has, &mut active_guard);
-                        }
-                    }
-                    Message::Piece(piece) => {
-                        let (b0, b1) = piece.data();
-                        let total_data_len = b0.len() + b1.len();
-                        bytes_since_ewma += total_data_len;
-                        last_useful_block_at = Instant::now();
-                        if let Some(ref limiter) = ctx.dl_limiter {
-                            limiter.consume(total_data_len).await;
-                        }
-                        peer_inflight.remove(&BlockRequest {
-                            piece: piece.index,
-                            begin: piece.begin,
-                            length: total_data_len as u32,
-                        });
-                        if let Some(ref sched) = active_guard.sched {
-                            let completed = if b1.is_empty() {
-                                sched.on_block_received(
-                                    ctx.peer_id_num,
-                                    piece.index,
-                                    piece.begin,
-                                    b0,
-                                )
-                            } else {
-                                let mut combined = Vec::with_capacity(total_data_len);
-                                combined.extend_from_slice(b0);
-                                combined.extend_from_slice(b1);
-                                sched.on_block_received(
-                                    ctx.peer_id_num,
-                                    piece.index,
-                                    piece.begin,
-                                    &combined,
-                                )
-                            };
-                            if let Some(done_idx) = completed {
-                                let _ = ctx.have_tx.send(done_idx);
-                            }
-                            if sched.is_peer_banned(ctx.peer_id_num) {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    Message::Request(req) => {
-                        if !ctx.disable_upload
-                            && req.length > 0
-                            && (req.length as usize) <= 64 * 1024
-                            && let Some(ref sched) = active_guard.sched
-                        {
-                            let mut block = vec![0u8; req.length as usize];
-                            if let Some(n) = sched.cache().read_complete_piece_range(
-                                req.index as usize,
-                                req.begin as usize,
-                                &mut block,
-                            ) && n == block.len()
-                            {
-                                if let Some(ref limiter) = ctx.ul_limiter {
-                                    limiter.consume(n).await;
+                        if !fast_handled {
+                            match Message::deserialize(&frame_buf[..4 + len], &[]) {
+                                Err(e) => {
+                                    tracing::debug!("peer {remote_addr} message parse error: {e}");
                                 }
-                                let wp = WirePiece::from_data(req.index, req.begin, &block);
-                                let needed = 13 + n;
-                                if out_buf.len() < needed {
-                                    out_buf.resize(needed, 0);
-                                }
-                                let sz =
-                                    Message::Piece(wp).serialize(&mut out_buf, &|| peer_ext_ids)?;
-                                stream.write_all(&out_buf[..sz]).await?;
-                                stream.flush().await?;
-                                ctx.stats.bytes_written.fetch_add(n as i64, Ordering::Relaxed);
-                                ctx.stats
-                                    .bytes_written_data
-                                    .fetch_add(n as i64, Ordering::Relaxed);
-                                ctx.stats.chunks_written.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    Message::Cancel(_) => {}
-                    Message::Extended(ext) => match ext {
-                        ExtendedMessage::Handshake(ehs) => {
-                            peer_ext_ids = ehs.m;
-                            tracing::debug!(
-                                "peer {remote_addr} ext_hs ut_meta={:?} meta_sz={:?} reqq={:?} v={:?}",
-                                peer_ext_ids.ut_metadata,
-                                ehs.metadata_size,
-                                ehs.reqq,
-                                ehs.v.as_ref().map(|b| String::from_utf8_lossy(b.0))
-                            );
-                            if let Some(reqq) = ehs.reqq
-                                && reqq > 0
-                            {
-                                peer_reqq = (reqq as usize).clamp(16, MAX_INFLIGHT_REQUESTS);
-                            }
-                            if let Some(msize) = ehs.metadata_size {
-                                ctx.metadata_assembler.set_total_size(msize as usize);
-                                metadata_requested = false;
-                            }
-                        }
-                        ExtendedMessage::UtMetadata(um) => match um {
-                            UtMetadata::Request(piece) => {
-                                if let Some(info_bytes) = (ctx.get_info_bytes)() {
-                                    let start = (piece as usize) * BLOCK_SIZE;
-                                    if start < info_bytes.len() {
-                                        let end = (start + BLOCK_SIZE).min(info_bytes.len());
-                                        let data = UtMetadataData::from_bytes(
-                                            piece,
-                                            info_bytes.len() as u32,
-                                            ByteBuf(&info_bytes[start..end]),
-                                        );
-                                        let reply = Message::Extended(ExtendedMessage::UtMetadata(
-                                            UtMetadata::Data(data),
-                                        ));
-                                        if let Ok(sz) =
-                                            reply.serialize(&mut out_buf, &|| peer_ext_ids)
-                                        {
-                                            stream.write_all(&out_buf[..sz]).await?;
-                                            stream.flush().await?;
+                                Ok((msg, _)) => match msg {
+                                    Message::KeepAlive => {}
+                                    Message::Choke => {
+                                        peer_choking = true;
+                                        active_guard.set_unchoked(false);
+                                        choked_since.get_or_insert_with(Instant::now);
+                                        peer_inflight.clear();
+                                        if let Some(ref sched) = active_guard.sched {
+                                            sched.release_peer_inflight(ctx.peer_id_num);
                                         }
-                                    } else {
-                                        let reply = Message::Extended(ExtendedMessage::UtMetadata(
-                                            UtMetadata::Reject(piece),
-                                        ));
-                                        if let Ok(sz) =
-                                            reply.serialize(&mut out_buf, &|| peer_ext_ids)
-                                        {
-                                            stream.write_all(&out_buf[..sz]).await?;
-                                            stream.flush().await?;
+                                        stop_burst = true;
+                                    }
+                                    Message::Unchoke => {
+                                        peer_choking = false;
+                                        active_guard.set_unchoked(true);
+                                        choked_since = None;
+                                        last_useful_block_at = Instant::now();
+                                        stop_burst = true;
+                                    }
+                                    Message::Interested | Message::NotInterested => {}
+                                    Message::Have(piece_idx) => {
+                                        if let Some(slot) = peer_has.get_mut(piece_idx as usize) {
+                                            *slot = true;
+                                            update_seeder_flag(&peer_has, &mut active_guard);
+                                        } else {
+                                            pending_haves.push(piece_idx);
                                         }
                                     }
-                                } else {
-                                    let reply = Message::Extended(ExtendedMessage::UtMetadata(
-                                        UtMetadata::Reject(piece),
-                                    ));
-                                    if let Ok(sz) = reply.serialize(&mut out_buf, &|| peer_ext_ids)
-                                    {
-                                        stream.write_all(&out_buf[..sz]).await?;
-                                        stream.flush().await?;
+                                    Message::Bitfield(bf) => {
+                                        if peer_has.is_empty() {
+                                            peer_raw_bitfield = Some(bf.0.to_vec());
+                                        } else {
+                                            apply_bitfield(bf.0, &mut peer_has);
+                                            update_seeder_flag(&peer_has, &mut active_guard);
+                                        }
                                     }
-                                }
-                            }
-                            UtMetadata::Data(d) => {
-                                let piece = d.piece();
-                                let mut chunk = vec![0u8; d.len()];
-                                d.copy_to_slice(&mut chunk);
-                                // Total size was already stored from handshake or can be inferred from UtMetadata
-                                // Wait: UtMetadataData keeps total_size private in librqbit-peer-protocol;
-                                // extract total_size directly from the raw bencode header in frame_buf.
-                                let total_size = extract_ut_metadata_total_size(&frame_buf[6..4 + len])
-                                    .unwrap_or(chunk.len());
-                                if let Some(info_bytes) =
-                                    ctx.metadata_assembler.on_piece(piece, total_size, chunk)
-                                {
-                                    if TorrentMetaInfo::from_info_bytes(
-                                        info_bytes.clone(),
-                                        Some(ctx.info_hash),
-                                    )
-                                    .is_ok()
-                                    {
-                                        (ctx.on_metadata_resolved)(info_bytes);
+                                    Message::Piece(piece) => {
+                                        let (b0, b1) = piece.data();
+                                        let total_data_len = b0.len() + b1.len();
+                                        bytes_since_ewma += total_data_len;
+                                        last_useful_block_at = Instant::now();
+                                        if let Some(ref limiter) = ctx.dl_limiter {
+                                            limiter.consume(total_data_len).await;
+                                        }
+                                        peer_inflight.remove(&BlockRequest {
+                                            piece: piece.index,
+                                            begin: piece.begin,
+                                            length: total_data_len as u32,
+                                        });
+                                        if let Some(ref sched) = active_guard.sched {
+                                            let completed = if b1.is_empty() {
+                                                sched.on_block_received(
+                                                    ctx.peer_id_num,
+                                                    piece.index,
+                                                    piece.begin,
+                                                    b0,
+                                                )
+                                            } else {
+                                                let mut combined =
+                                                    Vec::with_capacity(total_data_len);
+                                                combined.extend_from_slice(b0);
+                                                combined.extend_from_slice(b1);
+                                                sched.on_block_received(
+                                                    ctx.peer_id_num,
+                                                    piece.index,
+                                                    piece.begin,
+                                                    &combined,
+                                                )
+                                            };
+                                            if let Some(done_idx) = completed {
+                                                let _ = ctx.have_tx.send(done_idx);
+                                                stop_burst = true;
+                                            }
+                                            if sched.is_peer_banned(ctx.peer_id_num) {
+                                                return Ok(());
+                                            }
+                                        }
                                     }
-                                } else {
-                                    metadata_requested = false;
-                                }
-                            }
-                            UtMetadata::Reject(_) => {
-                                metadata_requested = false;
-                            }
-                        },
-                        ExtendedMessage::UtPex(pex) => {
-                            if !ctx.disable_pex {
-                                for peer in pex.added_peers() {
-                                    let _ = ctx.on_pex_peers.send(peer.addr);
-                                }
+                                    Message::Request(req) => {
+                                        if !ctx.disable_upload
+                                            && req.length > 0
+                                            && (req.length as usize) <= 64 * 1024
+                                            && let Some(ref sched) = active_guard.sched
+                                        {
+                                            let mut block = vec![0u8; req.length as usize];
+                                            if let Some(n) =
+                                                sched.cache().read_complete_piece_range(
+                                                    req.index as usize,
+                                                    req.begin as usize,
+                                                    &mut block,
+                                                )
+                                                && n == block.len()
+                                            {
+                                                if let Some(ref limiter) = ctx.ul_limiter {
+                                                    limiter.consume(n).await;
+                                                }
+                                                let wp = WirePiece::from_data(
+                                                    req.index, req.begin, &block,
+                                                );
+                                                let needed = 13 + n;
+                                                if out_buf.len() < needed {
+                                                    out_buf.resize(needed, 0);
+                                                }
+                                                let sz = Message::Piece(wp)
+                                                    .serialize(&mut out_buf, &|| peer_ext_ids)?;
+                                                stream.write_all(&out_buf[..sz]).await?;
+                                                stream.flush().await?;
+                                                ctx.stats
+                                                    .bytes_written
+                                                    .fetch_add(n as i64, Ordering::Relaxed);
+                                                ctx.stats
+                                                    .bytes_written_data
+                                                    .fetch_add(n as i64, Ordering::Relaxed);
+                                                ctx.stats
+                                                    .chunks_written
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    Message::Cancel(_) => {}
+                                    Message::Extended(ext) => match ext {
+                                        ExtendedMessage::Handshake(ehs) => {
+                                            peer_ext_ids = ehs.m;
+                                            tracing::debug!(
+                                                "peer {remote_addr} ext_hs ut_meta={:?} meta_sz={:?} reqq={:?} v={:?}",
+                                                peer_ext_ids.ut_metadata,
+                                                ehs.metadata_size,
+                                                ehs.reqq,
+                                                ehs.v.as_ref().map(|b| String::from_utf8_lossy(b.0))
+                                            );
+                                            if let Some(reqq) = ehs.reqq
+                                                && reqq > 0
+                                            {
+                                                peer_reqq =
+                                                    (reqq as usize).clamp(16, MAX_INFLIGHT_REQUESTS);
+                                            }
+                                            if let Some(msize) = ehs.metadata_size {
+                                                ctx.metadata_assembler
+                                                    .set_total_size(msize as usize);
+                                                metadata_requested = false;
+                                                stop_burst = true;
+                                            }
+                                        }
+                                        ExtendedMessage::UtMetadata(um) => match um {
+                                            UtMetadata::Request(piece) => {
+                                                if let Some(info_bytes) = (ctx.get_info_bytes)() {
+                                                    let start = (piece as usize) * BLOCK_SIZE;
+                                                    if start < info_bytes.len() {
+                                                        let end = (start + BLOCK_SIZE)
+                                                            .min(info_bytes.len());
+                                                        let data = UtMetadataData::from_bytes(
+                                                            piece,
+                                                            info_bytes.len() as u32,
+                                                            ByteBuf(&info_bytes[start..end]),
+                                                        );
+                                                        let reply = Message::Extended(
+                                                            ExtendedMessage::UtMetadata(
+                                                                UtMetadata::Data(data),
+                                                            ),
+                                                        );
+                                                        if let Ok(sz) = reply
+                                                            .serialize(&mut out_buf, &|| peer_ext_ids)
+                                                        {
+                                                            stream.write_all(&out_buf[..sz]).await?;
+                                                            stream.flush().await?;
+                                                        }
+                                                    } else {
+                                                        let reply = Message::Extended(
+                                                            ExtendedMessage::UtMetadata(
+                                                                UtMetadata::Reject(piece),
+                                                            ),
+                                                        );
+                                                        if let Ok(sz) = reply
+                                                            .serialize(&mut out_buf, &|| peer_ext_ids)
+                                                        {
+                                                            stream.write_all(&out_buf[..sz]).await?;
+                                                            stream.flush().await?;
+                                                        }
+                                                    }
+                                                } else {
+                                                    let reply = Message::Extended(
+                                                        ExtendedMessage::UtMetadata(
+                                                            UtMetadata::Reject(piece),
+                                                        ),
+                                                    );
+                                                    if let Ok(sz) = reply
+                                                        .serialize(&mut out_buf, &|| peer_ext_ids)
+                                                    {
+                                                        stream.write_all(&out_buf[..sz]).await?;
+                                                        stream.flush().await?;
+                                                    }
+                                                }
+                                            }
+                                            UtMetadata::Data(d) => {
+                                                let piece = d.piece();
+                                                let mut chunk = vec![0u8; d.len()];
+                                                d.copy_to_slice(&mut chunk);
+                                                let total_size =
+                                                    extract_ut_metadata_total_size(
+                                                        &frame_buf[6..4 + len],
+                                                    )
+                                                    .unwrap_or(chunk.len());
+                                                if let Some(info_bytes) = ctx
+                                                    .metadata_assembler
+                                                    .on_piece(piece, total_size, chunk)
+                                                {
+                                                    if TorrentMetaInfo::from_info_bytes(
+                                                        info_bytes.clone(),
+                                                        Some(ctx.info_hash),
+                                                    )
+                                                    .is_ok()
+                                                    {
+                                                        (ctx.on_metadata_resolved)(info_bytes);
+                                                    }
+                                                } else {
+                                                    metadata_requested = false;
+                                                }
+                                                stop_burst = true;
+                                            }
+                                            UtMetadata::Reject(piece) => {
+                                                ctx.metadata_assembler.release_piece(piece);
+                                                metadata_requested = false;
+                                                stop_burst = true;
+                                            }
+                                        },
+                                        ExtendedMessage::UtPex(pex) => {
+                                            if !ctx.disable_pex {
+                                                for peer in pex.added_peers() {
+                                                    let _ = ctx.on_pex_peers.send(peer.addr);
+                                                }
+                                            }
+                                        }
+                                        ExtendedMessage::Dyn(_, _) => {}
+                                    },
+                                },
                             }
                         }
-                        ExtendedMessage::Dyn(_, _) => {}
-                    },
+                    }
+
+                    if stop_burst
+                        || burst_count >= MAX_BUFFERED_FRAME_BURST
+                        || ctx.cancel.is_cancelled()
+                    {
+                        break;
+                    }
+                    if let Some(next_res) = frame_reader.try_next_buffered() {
+                        current_frame = Some(next_res?);
+                    }
                 }
             }
         }

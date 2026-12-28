@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cache::{Cache, CacheStorage, PieceRange, TorrReader};
 use crate::config::{BtConfig, DiscResolver};
 use crate::engine::lpd::LpdService;
-use crate::engine::peer::{PeerContext, PeerStream, run_peer_session};
+use crate::engine::peer::{PeerContext, PeerStream, run_peer_session, run_peer_session_tracked};
 use crate::engine::proxy::dial_peer_tcp;
 use crate::engine::scheduler::{MetadataAssembler, PieceScheduler, TorrentStats};
 use crate::engine::tracker::{AnnounceEvent, AnnounceParams, TrackerClient};
@@ -50,6 +50,7 @@ pub(crate) struct EngineShared {
     pub blocklist: Arc<IpBlocklist>,
     pub tracker_client: Arc<TrackerClient>,
     pub total_half_open: Arc<Semaphore>,
+    pub utp_dial_sem: Arc<Semaphore>,
     pub dl_limiter: Option<Arc<TokenBucket>>,
     pub ul_limiter: Option<Arc<TokenBucket>>,
     pub dht: Option<Dht>,
@@ -150,11 +151,133 @@ fn build_prefetch_protected_ranges(
     protected
 }
 
+const TCP_DIAL_TIMEOUT: Duration = Duration::from_millis(2000);
+const UTP_DIAL_TIMEOUT: Duration = Duration::from_millis(1800);
+const UTP_FALLBACK_ACTIVE_THRESHOLD: i32 = 60;
+const UTP_FALLBACK_UNCHOKED_THRESHOLD: i32 = 12;
+const UTP_FALLBACK_SEEDER_THRESHOLD: i32 = 15;
+const DEAD_PEER_COOLDOWN: Duration = Duration::from_secs(180);
+const MAX_KNOWN_PEERS: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerTransport {
+    Tcp,
+    Utp,
+}
+
+fn should_try_utp_fallback(
+    active_peers: i32,
+    unchoked_peers: i32,
+    connected_seeders: i32,
+) -> bool {
+    unchoked_peers < UTP_FALLBACK_UNCHOKED_THRESHOLD
+        && connected_seeders < UTP_FALLBACK_SEEDER_THRESHOLD
+        && active_peers < UTP_FALLBACK_ACTIVE_THRESHOLD
+}
+
+/// Gates per-torrent DHT lookups to protect ISP CGNAT UDP 5-tuple budgets.
+/// Always allows DHT before metadata arrives (bare magnets) or while the swarm is weak;
+/// skips DHT completely once trackers/PEX already delivered a healthy peer set.
+fn should_run_dht_crawl(
+    has_meta: bool,
+    active_peers: i32,
+    unchoked_peers: i32,
+    connected_seeders: i32,
+) -> bool {
+    !has_meta || (active_peers < 10 && connected_seeders < 5 && unchoked_peers < 8)
+}
+
+fn tracker_fail_backoff_secs(is_udp: bool, fail_streak: u32) -> u64 {
+    if is_udp {
+        match fail_streak {
+            1 => 30,
+            2 => 60,
+            _ => 120,
+        }
+    } else {
+        match fail_streak {
+            1 => 5,
+            2 => 15,
+            3 => 30,
+            _ => 60,
+        }
+    }
+}
+
+/// Computes the `left` parameter for tracker announces.
+/// Never announces `left=0` before metadata arrives (trackers omit seeders for `left=0`).
+pub fn compute_announce_left(has_meta: bool, known_len: i64) -> u64 {
+    if known_len > 0 {
+        known_len as u64
+    } else if !has_meta {
+        16_384
+    } else {
+        0
+    }
+}
+
+fn is_handshake_drop_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("early eof")
+        || lower.contains("reset")
+        || lower.contains("broken pipe")
+        || lower.contains("invalid handshake")
+        || lower.contains("handshake timeout")
+}
+
+struct HalfOpenGuard {
+    stats: Arc<TorrentStats>,
+    tor_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    global_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    notify: Arc<Notify>,
+}
+
+impl HalfOpenGuard {
+    fn new(
+        stats: Arc<TorrentStats>,
+        tor_permit: tokio::sync::OwnedSemaphorePermit,
+        global_permit: tokio::sync::OwnedSemaphorePermit,
+        notify: Arc<Notify>,
+    ) -> Self {
+        stats.half_open_peers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            stats,
+            tor_permit: Some(tor_permit),
+            global_permit: Some(global_permit),
+            notify,
+        }
+    }
+}
+
+impl Drop for HalfOpenGuard {
+    fn drop(&mut self) {
+        self.stats.half_open_peers.fetch_sub(1, Ordering::Relaxed);
+        let _ = self.tor_permit.take();
+        let _ = self.global_permit.take();
+        self.notify.notify_one();
+    }
+}
+
+struct ActiveConnGuard {
+    active_conns: Arc<Mutex<HashSet<SocketAddr>>>,
+    addr: SocketAddr,
+    notify: Arc<Notify>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.active_conns.lock().remove(&self.addr);
+        self.notify.notify_one();
+    }
+}
+
 /// An active or DB-backed torrent managed by `BtServer`.
 pub struct Torrent {
     instance_id: u64,
     info_hash: InfoHash,
     spec: RwLock<TorrentSpec>,
+    runtime_trackers: Vec<String>,
+    announced_ok_trackers: Mutex<Vec<String>>,
     fields: Mutex<MutableMeta>,
     meta: RwLock<Option<Arc<TorrentMetaInfo>>>,
     cache: RwLock<Option<Arc<Cache>>>,
@@ -182,6 +305,8 @@ impl Torrent {
             instance_id: NEXT_TORRENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             info_hash: record.info_hash,
             spec: RwLock::new(record.to_spec()),
+            runtime_trackers: Vec::new(),
+            announced_ok_trackers: Mutex::new(Vec::new()),
             fields: Mutex::new(MutableMeta {
                 title: record.title.clone(),
                 category: record.category.clone(),
@@ -220,7 +345,11 @@ impl Torrent {
     }
 
     /// Creates and starts an active `Torrent` attached to `EngineShared`.
-    pub(crate) fn start(spec: TorrentSpec, shared: Arc<EngineShared>) -> Result<Arc<Self>> {
+    pub(crate) fn start(
+        spec: TorrentSpec,
+        runtime_trackers: Vec<String>,
+        shared: Arc<EngineShared>,
+    ) -> Result<Arc<Self>> {
         let info_hash = spec.info_hash;
         let timeout_secs = shared.config.torrent_disconnect_timeout.clamp(1, 60) as u64;
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
@@ -234,6 +363,8 @@ impl Torrent {
             instance_id: NEXT_TORRENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             info_hash,
             spec: RwLock::new(spec),
+            runtime_trackers,
+            announced_ok_trackers: Mutex::new(Vec::new()),
             fields: Mutex::new(MutableMeta {
                 title: display_name,
                 category: String::new(),
@@ -301,6 +432,12 @@ impl Torrent {
 
     pub fn spec(&self) -> TorrentSpec {
         self.spec.read().clone()
+    }
+
+    /// Returns the deduplicated tracker list actually announced by this active torrent
+    /// (after applying `RetrackersMode`, `DefaultTrackers`, `trackerslist`, and `trackers.txt`).
+    pub fn effective_trackers(&self) -> Vec<String> {
+        self.runtime_trackers.clone()
     }
 
     pub fn stat(&self) -> TorrentStat {
@@ -1081,6 +1218,56 @@ impl Torrent {
         self.closed.cancel();
         self.got_info_notify.notify_waiters();
 
+        // Best-effort BEP 3 `event=stopped` announce for HTTP/HTTPS trackers that succeeded earlier
+        // (skip UDP trackers so closing a torrent never spawns a burst of ephemeral UDP 5-tuples).
+        let stop_urls: Vec<String> = std::mem::take(&mut *self.announced_ok_trackers.lock())
+            .into_iter()
+            .filter(|u| !u.to_ascii_lowercase().starts_with("udp://"))
+            .collect();
+        if !stop_urls.is_empty()
+            && let Some(ref shared) = self.shared
+        {
+            let shared = Arc::clone(shared);
+            let info_hash = self.info_hash;
+            let uploaded = self
+                .stats
+                .bytes_written_data
+                .load(Ordering::Relaxed)
+                .max(0) as u64;
+            let downloaded = self
+                .stats
+                .bytes_read_useful_data
+                .load(Ordering::Relaxed)
+                .max(0) as u64;
+            let has_meta = self.meta.read().is_some();
+            let left = compute_announce_left(has_meta, self.length());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let params = AnnounceParams {
+                        info_hash,
+                        peer_id: shared.peer_id,
+                        port: shared.listen_port,
+                        uploaded,
+                        downloaded,
+                        left,
+                        event: AnnounceEvent::Stopped,
+                        numwant: 0,
+                    };
+                    for url in stop_urls {
+                        let tc = Arc::clone(&shared.tracker_client);
+                        let p = params.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                tc.announce(&url, &p),
+                            )
+                            .await;
+                        });
+                    }
+                });
+            }
+        }
+
         if let Some(ref shared) = self.shared {
             (shared.on_remove)(self.info_hash, self.instance_id);
             if let Some(cache) = self.cache.write().take() {
@@ -1146,6 +1333,7 @@ impl Torrent {
                 Arc::new(Mutex::new(HashMap::new()));
             let dial_notify = Arc::new(Notify::new());
             let mut seen_recent: HashSet<SocketAddr> = HashSet::new();
+            let mut known_peers: HashSet<SocketAddr> = HashSet::new();
             let mut pending_queue: VecDeque<SocketAddr> = VecDeque::new();
             let mut clear_timer = tokio::time::interval(Duration::from_secs(60));
             clear_timer.tick().await;
@@ -1160,70 +1348,114 @@ impl Torrent {
                               tor_permit: tokio::sync::OwnedSemaphorePermit,
                               global_permit: tokio::sync::OwnedSemaphorePermit| {
                 t2.active_conns.lock().insert(addr);
-                t2.stats.half_open_peers.fetch_add(1, Ordering::Relaxed);
+                let ho_guard = HalfOpenGuard::new(
+                    Arc::clone(&t2.stats),
+                    tor_permit,
+                    global_permit,
+                    Arc::clone(&dn),
+                );
+                let _conn_guard_src = Arc::clone(&t2.active_conns);
 
                 tokio::spawn(async move {
+                    let _conn_guard = ActiveConnGuard {
+                        active_conns: _conn_guard_src,
+                        addr,
+                        notify: Arc::clone(&dn),
+                    };
                     let force_enc = s2.config.force_encrypt;
-                    let stream_res = connect_peer_transport(addr, &s2).await;
+                    let allow_utp_fb = should_try_utp_fallback(
+                        t2.stats.active_peers.load(Ordering::Relaxed),
+                        t2.stats.unchoked_peers.load(Ordering::Relaxed),
+                        t2.stats.connected_seeders.load(Ordering::Relaxed),
+                    );
+                    let stream_res = tokio::select! {
+                        _ = t2.closed.cancelled() => return,
+                        res = connect_peer_transport(addr, &s2, allow_utp_fb) => res,
+                    };
                     let stream_res = match stream_res {
-                        Ok(raw) if force_enc => {
-                            match crate::engine::mse::handshake_initiator(
-                                raw,
-                                t2.info_hash,
-                                crate::engine::mse::CRYPTO_RC4,
-                            )
-                            .await
-                            {
-                                Ok(mse) => Ok(PeerStream::Mse(Box::new(mse))),
+                        Ok((raw, transport)) if force_enc => {
+                            let mse_res = tokio::select! {
+                                _ = t2.closed.cancelled() => return,
+                                res = crate::engine::mse::handshake_initiator(
+                                    raw,
+                                    t2.info_hash,
+                                    crate::engine::mse::CRYPTO_RC4,
+                                ) => res,
+                            };
+                            match mse_res {
+                                Ok(mse) => Ok((PeerStream::Mse(Box::new(mse)), transport)),
                                 Err(e) => Err(e),
                             }
                         }
                         other => other,
                     };
-                    t2.stats.half_open_peers.fetch_sub(1, Ordering::Relaxed);
-                    drop(tor_permit);
-                    drop(global_permit);
-                    dn.notify_one();
+                    drop(ho_guard);
 
                     match stream_res {
-                        Ok(stream) => {
-                            let bytes_before = t2.stats.bytes_read.load(Ordering::Relaxed);
+                        Ok((stream, transport)) => {
+                            let peer_msgs_in = AtomicU64::new(0);
                             let ctx = t2.make_peer_context(&s2);
-                            if let Err(e) = run_peer_session(stream, addr, None, ctx).await {
+                            if let Err(e) =
+                                run_peer_session_tracked(stream, addr, None, ctx, Some(&peer_msgs_in))
+                                    .await
+                            {
                                 let msg = e.to_string();
-                                let bytes_after = t2.stats.bytes_read.load(Ordering::Relaxed);
-                                let eof_before_data = bytes_after == bytes_before
-                                    && (msg.contains("early eof")
-                                        || msg.contains("reset")
-                                        || msg.contains("broken pipe"));
-                                if !force_enc && eof_before_data && !t2.is_ip_banned(addr.ip()) {
-                                    // Retry once with BEP 8 MSE/PE for seeders requiring encryption.
+                                let no_peer_msgs = peer_msgs_in.load(Ordering::Relaxed) == 0;
+                                let handshake_dropped = no_peer_msgs && is_handshake_drop_error(&msg);
+                                if !force_enc
+                                    && handshake_dropped
+                                    && !t2.closed.is_cancelled()
+                                    && !t2.is_ip_banned(addr.ip())
+                                {
+                                    // Retry once with BEP 8 MSE/PE on the SAME transport that succeeded.
                                     let mut mse_ok = false;
-                                    if let Ok(raw2) = connect_peer_transport(addr, &s2).await
-                                        && let Ok(mse) = crate::engine::mse::handshake_initiator(
-                                            raw2,
-                                            t2.info_hash,
-                                            crate::engine::mse::CRYPTO_PLAINTEXT
-                                                | crate::engine::mse::CRYPTO_RC4,
-                                        )
-                                        .await
-                                    {
-                                        mse_ok = true;
-                                        let ctx2 = t2.make_peer_context(&s2);
-                                        if let Err(e2) = run_peer_session(
-                                            PeerStream::Mse(Box::new(mse)),
-                                            addr,
-                                            None,
-                                            ctx2,
-                                        )
-                                        .await
-                                        {
-                                            tracing::debug!("peer {addr} MSE session ended: {e2}");
+                                    if let (Ok(tp), Ok(gp)) = (
+                                        Arc::clone(&t2.half_open_sem).try_acquire_owned(),
+                                        Arc::clone(&s2.total_half_open).try_acquire_owned(),
+                                    ) {
+                                        let mse_ho = HalfOpenGuard::new(
+                                            Arc::clone(&t2.stats),
+                                            tp,
+                                            gp,
+                                            Arc::clone(&dn),
+                                        );
+                                        let raw2_res = tokio::select! {
+                                            _ = t2.closed.cancelled() => return,
+                                            res = connect_peer_same_transport(addr, &s2, transport) => res,
+                                        };
+                                        let mse_stream = match raw2_res {
+                                            Ok(raw2) => tokio::select! {
+                                                _ = t2.closed.cancelled() => return,
+                                                res = crate::engine::mse::handshake_initiator(
+                                                    raw2,
+                                                    t2.info_hash,
+                                                    crate::engine::mse::CRYPTO_PLAINTEXT
+                                                        | crate::engine::mse::CRYPTO_RC4,
+                                                ) => res.ok(),
+                                            },
+                                            Err(_) => None,
+                                        };
+                                        drop(mse_ho);
+                                        if let Some(mse) = mse_stream {
+                                            mse_ok = true;
+                                            let ctx2 = t2.make_peer_context(&s2);
+                                            if let Err(e2) = run_peer_session(
+                                                PeerStream::Mse(Box::new(mse)),
+                                                addr,
+                                                None,
+                                                ctx2,
+                                            )
+                                            .await
+                                            {
+                                                tracing::debug!(
+                                                    "peer {addr} MSE session ended: {e2}"
+                                                );
+                                            }
                                         }
                                     }
                                     if !mse_ok {
                                         fu.lock()
-                                            .insert(addr, Instant::now() + Duration::from_secs(90));
+                                            .insert(addr, Instant::now() + DEAD_PEER_COOLDOWN);
                                     }
                                 } else {
                                     tracing::debug!("peer {addr} session ended: {msg}");
@@ -1233,11 +1465,9 @@ impl Torrent {
                         Err(e) => {
                             tracing::trace!("dial {addr} failed: {e}");
                             fu.lock()
-                                .insert(addr, Instant::now() + Duration::from_secs(90));
+                                .insert(addr, Instant::now() + DEAD_PEER_COOLDOWN);
                         }
                     }
-                    t2.active_conns.lock().remove(&addr);
-                    dn.notify_one();
                 });
             };
 
@@ -1313,14 +1543,17 @@ impl Torrent {
                         {
                             continue;
                         }
+                        if pending_queue.len() >= MAX_PENDING_PEERS {
+                            continue;
+                        }
                         if this.active_conns.lock().contains(&addr) || !seen_recent.insert(addr) {
                             continue;
                         }
-                        this.stats.total_peers.fetch_add(1, Ordering::Relaxed);
-
-                        if pending_queue.len() < MAX_PENDING_PEERS {
-                            pending_queue.push_back(addr);
+                        if known_peers.len() < MAX_KNOWN_PEERS && known_peers.insert(addr) {
+                            this.stats.total_peers.fetch_add(1, Ordering::Relaxed);
                         }
+
+                        pending_queue.push_back(addr);
                         try_drain(&mut pending_queue);
                     }
                 }
@@ -1332,32 +1565,86 @@ impl Torrent {
         let Some(ref shared) = self.shared else {
             return;
         };
-        let tracker_urls: Vec<String> = {
+        let tracker_urls = self.runtime_trackers.clone();
+        let native_trackers: HashSet<String> = {
             let spec = self.spec.read();
-            let mut urls = Vec::new();
-            let mut seen = HashSet::new();
+            let mut set = HashSet::new();
             for tier in &spec.trackers {
                 for u in tier {
-                    if seen.insert(u.clone()) {
-                        urls.push(u.clone());
+                    let trimmed = u.trim();
+                    if !trimmed.is_empty() {
+                        set.insert(trimmed.to_string());
                     }
                 }
             }
-            urls
+            set
         };
+        let has_native_trackers = !native_trackers.is_empty();
+        let is_proxied = shared.tracker_client.is_proxied();
+        let mut udp_idx: usize = 0;
+        let mut non_native_idx: usize = 0;
 
         for url in tracker_urls {
+            let lower = url.to_ascii_lowercase();
+            let is_udp = lower.starts_with("udp://");
+            let is_native = native_trackers.contains(&url);
+            let is_extra_retracker = !is_native && (has_native_trackers || non_native_idx >= 8);
+            if !is_native {
+                non_native_idx += 1;
+            }
+            let initial_delay = if is_native {
+                Duration::ZERO
+            } else if !has_native_trackers && !is_extra_retracker {
+                if is_udp {
+                    let d = Duration::from_millis(((udp_idx * 30) as u64).min(300));
+                    udp_idx += 1;
+                    d
+                } else {
+                    Duration::ZERO
+                }
+            } else if is_udp {
+                let d = Duration::from_millis(1500 + ((udp_idx * 40) as u64).min(1000));
+                udp_idx += 1;
+                d
+            } else if is_proxied {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_millis(300)
+            };
+
             let this = Arc::clone(self);
             let shared = Arc::clone(shared);
             let cancel = self.closed.clone();
 
             tokio::spawn(async move {
+                if !initial_delay.is_zero() {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(initial_delay) => {}
+                    }
+                }
                 let mut event = AnnounceEvent::Started;
+                let mut ever_succeeded = false;
+                let mut fail_streak: u32 = 0;
+
                 loop {
                     if cancel.is_cancelled() {
                         return;
                     }
-                    let left = this.length().max(0) as u64;
+                    // Gate extra public retrackers once we have a strong connected swarm.
+                    if is_extra_retracker && this.meta.read().is_some() {
+                        let act = this.stats.active_peers.load(Ordering::Relaxed);
+                        let unchoked = this.stats.unchoked_peers.load(Ordering::Relaxed);
+                        let sds = this.stats.connected_seeders.load(Ordering::Relaxed);
+                        if unchoked >= 22 || sds >= 22 || act >= 40 {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                            }
+                        }
+                    }
+                    let has_meta = this.meta.read().is_some();
+                    let left = compute_announce_left(has_meta, this.length());
                     let downloaded = this
                         .stats
                         .bytes_read_useful_data
@@ -1378,29 +1665,73 @@ impl Torrent {
                         event,
                         numwant: 200,
                     };
-                    event = AnnounceEvent::None;
 
-                    let sleep_secs = match shared.tracker_client.announce(&url, &params).await {
+                    let announce_res = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        res = shared.tracker_client.announce(&url, &params) => res,
+                    };
+                    let mut announce_ok = false;
+                    let sleep_secs = match announce_res {
                         Ok(resp) => {
-                            tracing::debug!(
-                                "tracker {url} OK: peers={} complete={} incomplete={}",
-                                resp.peers.len(),
-                                resp.complete,
-                                resp.incomplete
-                            );
+                            announce_ok = true;
+                            event = AnnounceEvent::None;
+                            fail_streak = 0;
+                            if !ever_succeeded {
+                                ever_succeeded = true;
+                                this.announced_ok_trackers.lock().push(url.clone());
+                                tracing::info!(
+                                    "tracker {url} OK: peers={} complete={} incomplete={} left={left}",
+                                    resp.peers.len(),
+                                    resp.complete,
+                                    resp.incomplete
+                                );
+                            } else {
+                                tracing::debug!(
+                                    "tracker {url} OK: peers={} complete={} incomplete={} left={left}",
+                                    resp.peers.len(),
+                                    resp.complete,
+                                    resp.incomplete
+                                );
+                            }
                             if !resp.peers.is_empty() {
                                 this.add_peers(resp.peers);
                             }
                             resp.interval.clamp(15, 600) as u64
                         }
                         Err(e) => {
-                            tracing::debug!("tracker {url} announce failed: {e}");
-                            60
+                            fail_streak = fail_streak.saturating_add(1);
+                            if fail_streak == 1 {
+                                tracing::warn!("tracker {url} announce failed: {e:#}");
+                            } else {
+                                tracing::debug!(
+                                    "tracker {url} announce retry #{fail_streak} failed: {e:#}"
+                                );
+                            }
+                            tracker_fail_backoff_secs(is_udp, fail_streak)
                         }
                     };
 
+                    // Metadata arrived while an earlier `!has_meta` announce was in-flight:
+                    // immediately re-announce with the real `left` instead of sleeping up to 600s.
+                    if announce_ok && !has_meta && this.meta.read().is_some() {
+                        continue;
+                    }
+
+                    let wait_for_meta = !has_meta && this.meta.read().is_none();
+                    let notified = this.got_info_notify.notified();
+                    tokio::pin!(notified);
+                    if wait_for_meta {
+                        notified.as_mut().enable();
+                        if this.meta.read().is_some() {
+                            if announce_ok {
+                                continue;
+                            }
+                        }
+                    }
+
                     tokio::select! {
                         _ = cancel.cancelled() => return,
+                        _ = &mut notified, if wait_for_meta => {}
                         _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                     }
                 }
@@ -1418,29 +1749,204 @@ impl Torrent {
         if self.meta.read().as_ref().is_some_and(|m| m.private) {
             return;
         }
-        let dht = Arc::clone(dht);
-        let this = Arc::clone(self);
-        let cancel = self.closed.clone();
+        let has_native_trackers = self
+            .spec
+            .read()
+            .trackers
+            .iter()
+            .any(|tier| tier.iter().any(|u| !u.trim().is_empty()));
+        let enable_ipv6 = shared.config.enable_ipv6;
         let port = if shared.listen_port > 0 {
             Some(shared.listen_port)
         } else {
             None
         };
 
+        // Primary CGNAT-safe IPv4 BEP 5 iterative Kademlia crawler (<= 48 UDP 5-tuples/wave,
+        // deeper than librqbit-dht max_depth=4). Avoids librqbit-dht::get_peers' unpaced
+        // 500-600 UDP 5-tuple fanout per torrent that can exhaust ISP CGNAT limits.
+        let crawler_dht = Arc::clone(dht);
+        let crawler_this = Arc::clone(self);
+        let crawler_cancel = self.closed.clone();
+        let crawler_our_id = shared.peer_id;
+        let crawler_ih = self.info_hash;
+        let crawler_peer_tx = self.peer_tx.clone();
+        let crawler_bootstrap = shared.config.dht_bootstrap_addrs.clone();
         tokio::spawn(async move {
-            let mut stream = dht.get_peers(this.info_hash.to_id20(), port);
-            loop {
+            let mut wave = 0u32;
+            let mut bootstrap_ips: Vec<SocketAddr> = Vec::new();
+            // Bare magnets crawl DHT immediately; torrents with native trackers give trackers
+            // and TCP handshakes 3.5s head start to avoid unnecessary DHT UDP 5-tuples.
+            if has_native_trackers {
                 tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    maybe_peer = stream.next() => {
-                        match maybe_peer {
-                            Some(addr) => this.add_peers([addr]),
-                            None => return,
+                    _ = crawler_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(3500)) => {}
+                }
+            }
+            loop {
+                if crawler_cancel.is_cancelled()
+                    || crawler_this.meta.read().as_ref().is_some_and(|m| m.private)
+                {
+                    return;
+                }
+                let has_meta = crawler_this.meta.read().is_some();
+                let act = crawler_this.stats.active_peers.load(Ordering::Relaxed);
+                let unchoked = crawler_this.stats.unchoked_peers.load(Ordering::Relaxed);
+                let sds = crawler_this.stats.connected_seeders.load(Ordering::Relaxed);
+                if !should_run_dht_crawl(has_meta, act, unchoked, sds) {
+                    tokio::select! {
+                        _ = crawler_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
+                    }
+                }
+                wave += 1;
+
+                if bootstrap_ips.is_empty() {
+                    let fallbacks: Vec<String> = crawler_bootstrap.clone().unwrap_or_else(|| {
+                        crate::engine::server::DEFAULT_DHT_BOOTSTRAP_ADDRS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    });
+                    for host_port in fallbacks {
+                        if let Ok(resolved) = tokio::net::lookup_host(&host_port).await {
+                            for a in resolved {
+                                if a.is_ipv4() && a.port() > 0 && !bootstrap_ips.contains(&a) {
+                                    bootstrap_ips.push(a);
+                                }
+                            }
                         }
                     }
                 }
+
+                // Pull closest warm Kademlia routing-table nodes with their node IDs so the
+                // crawler descends by XOR distance immediately instead of draining distant seeds.
+                let rt_nodes: Vec<([u8; 20], SocketAddr)> =
+                    crawler_dht.with_routing_tables(|v4, _| {
+                        let mut nodes: Vec<([u8; 20], [u8; 20], SocketAddr)> = v4
+                            .iter()
+                            .filter(|n| n.addr().is_ipv4() && n.addr().port() > 0)
+                            .map(|n| {
+                                let id = n.id().0;
+                                (
+                                    crate::engine::dht_crawler::xor_distance(&id, &crawler_ih.0),
+                                    id,
+                                    n.addr(),
+                                )
+                            })
+                            .collect();
+                        nodes.sort_by_key(|(d, _, _)| *d);
+                        nodes
+                            .into_iter()
+                            .take(32)
+                            .map(|(_, id, a)| (id, a))
+                            .collect()
+                    });
+
+                let stats = crate::engine::dht_crawler::crawl_peers_wave_seeded(
+                    crawler_our_id,
+                    crawler_ih,
+                    bootstrap_ips.clone(),
+                    rt_nodes,
+                    port,
+                    &crawler_peer_tx,
+                    &crawler_cancel,
+                )
+                .await;
+                tracing::info!(
+                    "DHT crawler {crawler_ih} wave #{wave}: queried={} responded={} peers={}",
+                    stats.queried,
+                    stats.responded,
+                    stats.peers_found
+                );
+
+                let still_starving = crawler_this.meta.read().is_none()
+                    && crawler_this.stats.active_peers.load(Ordering::Relaxed) < 4;
+                let delay = if stats.responded == 0 || still_starving {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(60)
+                };
+                tokio::select! {
+                    _ = crawler_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
         });
+
+        // IPv6-only companion: `dht_crawler` operates over IPv4, so retain gated `librqbit-dht`
+        // `get_peers` solely when IPv6 is explicitly enabled.
+        if enable_ipv6 {
+            let dht = Arc::clone(dht);
+            let this = Arc::clone(self);
+            let cancel = self.closed.clone();
+            tokio::spawn(async move {
+                if has_native_trackers {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(3500)) => {}
+                    }
+                }
+                loop {
+                    if cancel.is_cancelled() || this.meta.read().as_ref().is_some_and(|m| m.private)
+                    {
+                        return;
+                    }
+                    let has_meta = this.meta.read().is_some();
+                    let act = this.stats.active_peers.load(Ordering::Relaxed);
+                    let unchoked = this.stats.unchoked_peers.load(Ordering::Relaxed);
+                    let sds = this.stats.connected_seeders.load(Ordering::Relaxed);
+                    if !should_run_dht_crawl(has_meta, act, unchoked, sds) {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
+                        }
+                    }
+
+                    let mut stream = dht.get_peers(this.info_hash.to_id20(), port);
+                    let mut health_check = tokio::time::interval(Duration::from_secs(2));
+                    health_check.tick().await;
+                    let ended_unexpectedly = loop {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = health_check.tick() => {
+                                if this.meta.read().as_ref().is_some_and(|m| m.private) {
+                                    return;
+                                }
+                                let hm = this.meta.read().is_some();
+                                let act_now = this.stats.active_peers.load(Ordering::Relaxed);
+                                let unchoked_now = this.stats.unchoked_peers.load(Ordering::Relaxed);
+                                let sds_now = this.stats.connected_seeders.load(Ordering::Relaxed);
+                                if !should_run_dht_crawl(hm, act_now, unchoked_now, sds_now) {
+                                    break false;
+                                }
+                            }
+                            maybe_peer = stream.next() => {
+                                match maybe_peer {
+                                    Some(addr) => {
+                                        if this.meta.read().as_ref().is_some_and(|m| m.private) {
+                                            return;
+                                        }
+                                        this.add_peers([addr]);
+                                    }
+                                    None => break true,
+                                }
+                            }
+                        }
+                    };
+                    drop(stream);
+                    let delay = if ended_unexpectedly {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(30)
+                    };
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            });
+        }
     }
 
     fn spawn_lpd(self: &Arc<Self>) {
@@ -1869,8 +2375,34 @@ impl Torrent {
     }
 }
 
-async fn connect_peer_transport(addr: SocketAddr, shared: &EngineShared) -> Result<PeerStream> {
-    let dial_timeout = Duration::from_millis(3500);
+async fn dial_tcp_first_or_utp_fallback<F1, F2>(
+    tcp_fut: F1,
+    utp_fut: F2,
+    allow_utp_fallback: bool,
+) -> Result<(PeerStream, PeerTransport)>
+where
+    F1: std::future::Future<Output = Result<PeerStream>>,
+    F2: std::future::Future<Output = Result<PeerStream>>,
+{
+    match tcp_fut.await {
+        Ok(stream) => Ok((stream, PeerTransport::Tcp)),
+        Err(te) => {
+            if !allow_utp_fallback {
+                return Err(te);
+            }
+            utp_fut
+                .await
+                .map(|s| (s, PeerTransport::Utp))
+                .map_err(|ue| anyhow::anyhow!("TCP failed ({te}); uTP failed ({ue})"))
+        }
+    }
+}
+
+async fn connect_peer_transport(
+    addr: SocketAddr,
+    shared: &EngineShared,
+    allow_utp_fallback: bool,
+) -> Result<(PeerStream, PeerTransport)> {
     // If peer proxy is configured, always route peer traffic over proxied TCP.
     let use_proxy = shared
         .config
@@ -1878,31 +2410,78 @@ async fn connect_peer_transport(addr: SocketAddr, shared: &EngineShared) -> Resu
         .as_ref()
         .is_some_and(|p| p.proxies_peers());
 
-    if !shared.config.disable_tcp || use_proxy {
-        match dial_peer_tcp(addr, shared.config.proxy.as_ref(), dial_timeout).await {
-            Ok(tcp) => {
+    let tcp_enabled = !shared.config.disable_tcp || use_proxy;
+    let utp_sock = if !use_proxy && !shared.config.disable_utp {
+        shared.utp.as_ref()
+    } else {
+        None
+    };
+
+    match (tcp_enabled, utp_sock) {
+        (true, Some(utp)) => {
+            let tcp_fut = async {
+                let tcp = dial_peer_tcp(addr, shared.config.proxy.as_ref(), TCP_DIAL_TIMEOUT).await?;
                 let _ = tcp.set_nodelay(true);
-                return Ok(PeerStream::Tcp(tcp));
-            }
-            Err(tcp_err) => {
-                if use_proxy || shared.config.disable_utp {
-                    return Err(tcp_err);
-                }
-            }
+                Ok(PeerStream::Tcp(tcp))
+            };
+            let utp_fut = async {
+                let Ok(_utp_permit) = Arc::clone(&shared.utp_dial_sem).try_acquire_owned() else {
+                    bail!("uTP dial concurrency cap reached for {addr}");
+                };
+                let stream = tokio::time::timeout(UTP_DIAL_TIMEOUT, utp.connect(addr))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("uTP connect to {addr} timed out"))?
+                    .map_err(|e| anyhow::anyhow!("uTP connect to {addr} failed: {e}"))?;
+                Ok(PeerStream::Utp(stream))
+            };
+            dial_tcp_first_or_utp_fallback(tcp_fut, utp_fut, allow_utp_fallback).await
+        }
+        (true, None) => {
+            let tcp = dial_peer_tcp(addr, shared.config.proxy.as_ref(), TCP_DIAL_TIMEOUT).await?;
+            let _ = tcp.set_nodelay(true);
+            Ok((PeerStream::Tcp(tcp), PeerTransport::Tcp))
+        }
+        (false, Some(utp)) => {
+            let _utp_permit = Arc::clone(&shared.utp_dial_sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("uTP dial semaphore closed"))?;
+            let stream = tokio::time::timeout(UTP_DIAL_TIMEOUT, utp.connect(addr))
+                .await
+                .map_err(|_| anyhow::anyhow!("uTP connect to {addr} timed out"))?
+                .map_err(|e| anyhow::anyhow!("uTP connect to {addr} failed: {e}"))?;
+            Ok((PeerStream::Utp(stream), PeerTransport::Utp))
+        }
+        (false, None) => bail!("all peer transports disabled for {addr}"),
+    }
+}
+
+async fn connect_peer_same_transport(
+    addr: SocketAddr,
+    shared: &EngineShared,
+    transport: PeerTransport,
+) -> Result<PeerStream> {
+    match transport {
+        PeerTransport::Tcp => {
+            let tcp = dial_peer_tcp(addr, shared.config.proxy.as_ref(), TCP_DIAL_TIMEOUT).await?;
+            let _ = tcp.set_nodelay(true);
+            Ok(PeerStream::Tcp(tcp))
+        }
+        PeerTransport::Utp => {
+            let utp = shared
+                .utp
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("uTP unavailable for {addr}"))?;
+            let Ok(_utp_permit) = Arc::clone(&shared.utp_dial_sem).try_acquire_owned() else {
+                bail!("uTP dial concurrency cap reached for {addr}");
+            };
+            let stream = tokio::time::timeout(UTP_DIAL_TIMEOUT, utp.connect(addr))
+                .await
+                .map_err(|_| anyhow::anyhow!("uTP connect to {addr} timed out"))?
+                .map_err(|e| anyhow::anyhow!("uTP connect to {addr} failed: {e}"))?;
+            Ok(PeerStream::Utp(stream))
         }
     }
-
-    if !shared.config.disable_utp
-        && let Some(ref utp) = shared.utp
-    {
-        let stream = tokio::time::timeout(dial_timeout, utp.connect(addr))
-            .await
-            .map_err(|_| anyhow::anyhow!("uTP connect to {addr} timed out"))?
-            .map_err(|e| anyhow::anyhow!("uTP connect to {addr} failed: {e}"))?;
-        return Ok(PeerStream::Utp(stream));
-    }
-
-    bail!("all peer transports disabled or failed for {addr}")
 }
 
 fn raw_file_stats(meta: &TorrentMetaInfo) -> Vec<TorrentFileStat> {
@@ -1973,5 +2552,136 @@ impl StreamGuard {
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         ACTIVE_STREAMS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_announce_left_never_zero_without_metadata() {
+        assert_eq!(compute_announce_left(false, 0), 16_384);
+        assert_eq!(compute_announce_left(false, -1), 16_384);
+        assert_eq!(compute_announce_left(false, 5_000), 5_000);
+        assert_eq!(compute_announce_left(true, 100_000), 100_000);
+        assert_eq!(compute_announce_left(true, 0), 0);
+    }
+
+    #[test]
+    fn handshake_drop_error_is_case_insensitive() {
+        assert!(is_handshake_drop_error("Broken pipe (os error 32)"));
+        assert!(is_handshake_drop_error("Connection reset by peer"));
+        assert!(is_handshake_drop_error("early eof"));
+        assert!(is_handshake_drop_error("Invalid handshake from 1.2.3.4:6881"));
+        assert!(is_handshake_drop_error("handshake timeout with 1.2.3.4:6881"));
+        assert!(!is_handshake_drop_error("self-connection"));
+    }
+
+    #[test]
+    fn utp_fallback_and_tracker_backoff_gate_cgnat_udp() {
+        assert!(should_try_utp_fallback(0, 0, 0));
+        // Even with 45 choked TCP peers (0 unchoked, 0 seeders), uTP fallback stays enabled.
+        assert!(should_try_utp_fallback(45, 0, 0));
+        assert!(should_try_utp_fallback(20, 11, 14));
+        // Once we have 12+ unchoked peers, 15+ seeders, or 60+ active peers, shut off uTP fallback.
+        assert!(!should_try_utp_fallback(20, 12, 0));
+        assert!(!should_try_utp_fallback(15, 5, 15));
+        assert!(!should_try_utp_fallback(60, 0, 0));
+
+        assert_eq!(tracker_fail_backoff_secs(false, 1), 5);
+        assert_eq!(tracker_fail_backoff_secs(false, 2), 15);
+        assert_eq!(tracker_fail_backoff_secs(true, 1), 30);
+        assert_eq!(tracker_fail_backoff_secs(true, 2), 60);
+        assert_eq!(tracker_fail_backoff_secs(true, 3), 120);
+
+        // DHT crawl gate: always on before metadata or on weak swarms; off on healthy swarms.
+        assert!(should_run_dht_crawl(false, 25, 15, 10));
+        assert!(should_run_dht_crawl(true, 9, 7, 4));
+        assert!(!should_run_dht_crawl(true, 10, 0, 0));
+        assert!(!should_run_dht_crawl(true, 6, 0, 5));
+        assert!(!should_run_dht_crawl(true, 8, 8, 0));
+    }
+
+    #[tokio::test]
+    async fn tcp_first_skips_utp_on_success_or_when_fallback_disallowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        // 1. Slow-but-succeeding TCP (>250ms) must NOT poll uTP at all.
+        let utp_polled = Arc::new(AtomicBool::new(false));
+        let up = Arc::clone(&utp_polled);
+        let tcp_fut = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let s = tokio::net::TcpStream::connect(addr).await?;
+            Ok(PeerStream::Tcp(s))
+        };
+        let utp_fut = async move {
+            up.store(true, Ordering::SeqCst);
+            bail!("must not run")
+        };
+        let (_, transport) = dial_tcp_first_or_utp_fallback(tcp_fut, utp_fut, true)
+            .await
+            .unwrap();
+        assert_eq!(transport, PeerTransport::Tcp);
+        assert!(!utp_polled.load(Ordering::SeqCst));
+
+        // 2. Failed TCP with allow_utp_fallback=false must NOT poll uTP.
+        let utp_polled2 = Arc::new(AtomicBool::new(false));
+        let up2 = Arc::clone(&utp_polled2);
+        let res = dial_tcp_first_or_utp_fallback(
+            async { bail!("tcp failed") },
+            async move {
+                up2.store(true, Ordering::SeqCst);
+                bail!("must not run")
+            },
+            false,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(!utp_polled2.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn tcp_first_falls_back_to_utp_when_tcp_fails_and_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let (_, transport) = dial_tcp_first_or_utp_fallback(
+            async { bail!("tcp refused") },
+            async move {
+                let s = tokio::net::TcpStream::connect(addr).await?;
+                Ok(PeerStream::Tcp(s))
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(transport, PeerTransport::Utp);
+    }
+
+    #[test]
+    fn half_open_guard_releases_counter_and_permits_on_drop() {
+        let stats = Arc::new(TorrentStats::default());
+        let tor_sem = Arc::new(Semaphore::new(1));
+        let glob_sem = Arc::new(Semaphore::new(1));
+        let notify = Arc::new(Notify::new());
+
+        let tp = Arc::clone(&tor_sem).try_acquire_owned().unwrap();
+        let gp = Arc::clone(&glob_sem).try_acquire_owned().unwrap();
+        let guard = HalfOpenGuard::new(Arc::clone(&stats), tp, gp, notify);
+        assert_eq!(stats.half_open_peers.load(Ordering::Relaxed), 1);
+        assert!(tor_sem.try_acquire().is_err());
+        assert!(glob_sem.try_acquire().is_err());
+        drop(guard);
+        assert_eq!(stats.half_open_peers.load(Ordering::Relaxed), 0);
+        assert!(tor_sem.try_acquire().is_ok());
+        assert!(glob_sem.try_acquire().is_ok());
     }
 }

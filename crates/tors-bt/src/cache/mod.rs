@@ -405,7 +405,6 @@ impl Cache {
         };
         if removed {
             self.active_readers.fetch_sub(1, Ordering::AcqRel);
-            self.clear_priority();
             self.get_rem_pieces();
         }
     }
@@ -606,7 +605,7 @@ impl Cache {
             .max(8 << 20)
             .min((cap / 8).max(self.piece_length));
 
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(bool, i64, usize, Arc<Piece>)> = Vec::new();
         let mut fill = 0i64;
         let mut logical_fill = 0i64;
 
@@ -622,7 +621,7 @@ impl Cache {
                 || (!fg_ranges.is_empty()
                     && is_id_in_file_be_capped(&fg_ranges, p.id, self.piece_length, keep_bytes));
             if sz > 0 && !protect {
-                candidates.push(Arc::clone(p));
+                candidates.push((p.is_complete(), p.accessed(), p.id, Arc::clone(p)));
             }
         }
 
@@ -630,24 +629,16 @@ impl Cache {
         self.set_load_priority(&ranges);
 
         // Complete pieces first, oldest first; downloading pieces last.
-        candidates.sort_by(|a, b| {
-            let ac = a.is_complete();
-            let bc = b.is_complete();
-            if ac != bc {
-                bc.cmp(&ac) // true (complete) before false (downloading)
-            } else {
-                a.accessed().cmp(&b.accessed())
-            }
+        // Keys are snapshotted above so concurrent atomic updates cannot violate total order.
+        candidates.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
         });
 
         self.filled.store(fill, Ordering::Release);
         self.live_filled.store(logical_fill, Ordering::Release);
-        candidates
-    }
-
-    fn clear_priority(&self) {
-        let ranges = self.collect_active_ranges();
-        self.clear_priority_with_ranges(&ranges);
+        candidates.into_iter().map(|(_, _, _, p)| p).collect()
     }
 
     fn clear_priority_with_ranges(&self, ranges: &[PieceRange]) {
@@ -686,7 +677,13 @@ impl Cache {
             .count()
             .max(1);
         let conn_limit = self.connections_limit.load(Ordering::Acquire).max(1);
-        let count = (conn_limit / use_readers).max(4);
+        // Cap simultaneous open incomplete pieces to ~64 MiB (clamped to 8..=64 pieces)
+        // so peer bandwidth stays concentrated on sequential streaming pieces across all piece sizes.
+        let by_bytes = ((64u64 << 20)
+            .checked_div(self.piece_length)
+            .unwrap_or(16) as usize)
+            .clamp(8, 64);
+        let count = (conn_limit / use_readers).min(by_bytes).max(4);
         let _ = ranges; // priorities always armed for reader's current window
 
         // Pass 1: background prefetch readers always receive lowest active priority (Normal).
@@ -1129,5 +1126,40 @@ mod tests {
         assert_eq!(n, 128);
         assert_eq!(&out[..], &payload[100..228]);
         assert_eq!(cache.max_concurrent_readers(), 0);
+    }
+
+    #[test]
+    fn get_rem_pieces_concurrent_completion_never_panics() {
+        let cfg = BtConfig {
+            cache_size: 4 << 20,
+            use_disk: false,
+            ..Default::default()
+        };
+        let cache = Cache::new(InfoHash([8u8; 20]), 16_384, 64 * 16_384, &cfg);
+        let pieces = cache.pieces_snapshot().unwrap();
+        for p in pieces.iter() {
+            p.set_test_state(1024, false, 1);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pieces_bg = Arc::clone(&pieces);
+        let mutator = std::thread::spawn(move || {
+            let mut tick = 0i64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                tick = tick.wrapping_add(1);
+                for (i, p) in pieces_bg.iter().enumerate() {
+                    let complete = ((tick as usize + i) & 1) == 0;
+                    p.set_test_state(1024, complete, tick.wrapping_add(i as i64));
+                }
+            }
+        });
+
+        for _ in 0..400 {
+            let rem = cache.get_rem_pieces();
+            assert_eq!(rem.len(), 64);
+        }
+        stop.store(true, Ordering::Relaxed);
+        mutator.join().unwrap();
     }
 }

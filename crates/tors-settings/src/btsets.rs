@@ -11,21 +11,21 @@ pub const DEFAULT_TRACKERS_LIST_URLS: &[&str] = &[
     "https://raw.githack.com/ngosang/trackerslist/master/trackers_best_ip.txt",
 ];
 
-/// Built-in fallback trackers list matching Go `DefaultTrackersText`.
-pub const DEFAULT_TRACKERS_TEXT: &str = "http://retracker.local/announce\n\
-http://bt4.t-ru.org/ann?magnet\n\
-http://retracker.mgts.by:80/announce\n\
-http://tracker.city9x.com:2710/announce\n\
-http://tracker.electro-torrent.pl:80/announce\n\
-http://tracker.internetwarriors.net:1337/announce\n\
+/// Built-in fallback trackers list (verified live HTTP + UDP endpoints, no dead/WSS stubs).
+pub const DEFAULT_TRACKERS_TEXT: &str = "http://tracker.opentrackr.org:1337/announce\n\
+http://43.250.54.126:6969/announce\n\
+http://135.125.236.64:6969/announce\n\
+http://211.75.205.188:6969/announce\n\
 http://tracker2.itzmx.com:6961/announce\n\
-udp://opentor.org:2710\n\
-udp://public.popcorn-tracker.org:6969/announce\n\
-udp://tracker.opentrackr.org:1337/announce\n\
-http://bt.svao-ix.ru/announce\n\
+http://tracker.internetwarriors.net:1337/announce\n\
+udp://open.stealth.si:80/announce\n\
+udp://tracker.torrent.eu.org:451/announce\n\
+udp://tracker-udp.gbitt.info:80/announce\n\
+udp://opentor.net:6969/announce\n\
+udp://exodus.desync.com:6969/announce\n\
 udp://explodie.org:6969/announce\n\
-wss://tracker.btorrent.xyz\n\
-wss://tracker.openwebtorrent.com";
+udp://209.141.59.16:6969/announce\n\
+udp://185.121.168.96:1337/announce";
 
 pub const DEFAULT_TMDB_API_URL: &str = "https://api.themoviedb.org";
 pub const DEFAULT_TMDB_IMAGE_URL: &str = "https://image.tmdb.org";

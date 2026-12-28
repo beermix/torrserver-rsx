@@ -1,5 +1,6 @@
 //! Pure-Rust BitTorrent streaming engine.
 
+pub mod dht_crawler;
 pub mod lpd;
 pub mod mse;
 pub mod peer;

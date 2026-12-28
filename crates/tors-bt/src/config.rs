@@ -15,10 +15,10 @@ use url::Url;
 use crate::link::{InfoHash, TorrentSpec};
 use crate::state::TorrentFileStat;
 
-/// Default half-open connections per torrent (raised for high-throughput routers like NanoPi R6S).
-pub const DEFAULT_HALF_OPEN_CONNS_PER_TORRENT: usize = 120;
+/// Default half-open connections per torrent (matches Go TorrServer `ho=50` for CGNAT/TPROXY safety).
+pub const DEFAULT_HALF_OPEN_CONNS_PER_TORRENT: usize = 50;
 /// Default global half-open connections limit.
-pub const DEFAULT_TOTAL_HALF_OPEN_CONNS: usize = 600;
+pub const DEFAULT_TOTAL_HALF_OPEN_CONNS: usize = 200;
 
 /// Proxy routing mode (`--proxymode tracker|peers|full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
