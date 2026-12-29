@@ -200,7 +200,6 @@ async fn retrackers_applied_on_all_activation_paths_without_polluting_db() {
         data_path: tmp_dir.clone(),
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let server = BtServer::new(cfg.clone(), store.clone());
@@ -307,7 +306,6 @@ async fn http_tracker_magnet_sends_nonzero_left_params_and_reannounces_on_metada
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let server = BtServer::with_in_memory_store(cfg);
@@ -463,7 +461,6 @@ async fn http_tracker_preserves_started_event_and_retries_fast_on_failure() {
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let server = BtServer::with_in_memory_store(cfg);
@@ -834,5 +831,96 @@ async fn proxied_tracker_client_caps_concurrency_and_sets_connection_close() {
     assert!(
         peak <= 12,
         "expected proxied HTTP tracker concurrency <= 12, observed peak {peak}"
+    );
+}
+
+#[tokio::test]
+async fn udp_tracker_reuses_single_local_port_across_concurrent_announces() {
+    use std::collections::HashSet;
+
+    async fn spawn_mock_udp_tracker(
+        peer_port: u16,
+        seen: Arc<Mutex<HashSet<SocketAddr>>>,
+        cancel: CancellationToken,
+    ) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = sock.recv_from(&mut buf) => {
+                        let Ok((n, from)) = res else { return };
+                        seen.lock().await.insert(from);
+                        if n < 16 { continue; }
+                        let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                        let tx_id = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                        if action == 0 {
+                            let mut reply = [0u8; 16];
+                            reply[0..4].copy_from_slice(&0u32.to_be_bytes());
+                            reply[4..8].copy_from_slice(&tx_id.to_be_bytes());
+                            reply[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+                            let _ = sock.send_to(&reply, from).await;
+                        } else if action == 1 && n >= 98 {
+                            let mut reply = vec![0u8; 26];
+                            reply[0..4].copy_from_slice(&1u32.to_be_bytes());
+                            reply[4..8].copy_from_slice(&tx_id.to_be_bytes());
+                            reply[8..12].copy_from_slice(&60u32.to_be_bytes());
+                            reply[12..16].copy_from_slice(&1u32.to_be_bytes());
+                            reply[16..20].copy_from_slice(&3u32.to_be_bytes());
+                            reply[20..24].copy_from_slice(&[127, 0, 0, 1]);
+                            reply[24..26].copy_from_slice(&peer_port.to_be_bytes());
+                            let _ = sock.send_to(&reply, from).await;
+                        }
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    let cancel = CancellationToken::new();
+    let seen: Arc<Mutex<HashSet<SocketAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+    let tr1 = spawn_mock_udp_tracker(51001, Arc::clone(&seen), cancel.clone()).await;
+    let tr2 = spawn_mock_udp_tracker(51002, Arc::clone(&seen), cancel.clone()).await;
+
+    let client = Arc::new(TrackerClient::new(None, false).unwrap());
+    let mut handles = Vec::new();
+    for i in 0..8u8 {
+        let cl = Arc::clone(&client);
+        let target = if i % 2 == 0 { tr1 } else { tr2 };
+        let expected_port = if i % 2 == 0 { 51001 } else { 51002 };
+        handles.push(tokio::spawn(async move {
+            let params = AnnounceParams {
+                info_hash: InfoHash([i; 20]),
+                peer_id: *b"-qB4390-UDPMUX000001",
+                port: 6881,
+                uploaded: 0,
+                downloaded: 0,
+                left: 16_384,
+                event: AnnounceEvent::Started,
+                numwant: 50,
+            };
+            let resp = cl
+                .announce(&format!("udp://{target}/announce"), &params)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.peers,
+                vec![format!("127.0.0.1:{expected_port}").parse().unwrap()]
+            );
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    cancel.cancel();
+
+    let sources = seen.lock().await;
+    assert_eq!(
+        sources.len(),
+        1,
+        "all UDP tracker announces must share one local ephemeral port, observed: {sources:?}"
     );
 }

@@ -168,20 +168,6 @@ pub fn generate_m3u_entries(
         m3u.push_str(fn_name);
         m3u.push('\n');
 
-        let namesakes = find_file_namesakes(files, f);
-        if !namesakes.is_empty() {
-            m3u.push_str("#EXTVLCOPT:input-slave=");
-            for ns in namesakes {
-                let sname = base_name(&ns.path);
-                m3u.push_str(&format!(
-                    "{host}/stream/{}?link={hash}&index={}&play#",
-                    path_escape(sname),
-                    ns.id
-                ));
-            }
-            m3u.push('\n');
-        }
-
         m3u.push_str(&format!(
             "{host}/stream/{}?link={hash}&index={}&play\n",
             path_escape(fn_name),
@@ -476,7 +462,7 @@ mod tests {
         assert!(m3u.starts_with("#EXTM3U\n"));
         assert!(!m3u.contains("Title 01.m2ts"));
         assert!(m3u.contains("#EXTINF:0,Title 02.m2ts\n"));
-        assert!(m3u.contains("#EXTVLCOPT:input-slave=http://127.0.0.1:8090/stream/Title%2002.rus.srt?link=deadbeef&index=10000003&play#\n"));
+        assert!(!m3u.contains("#EXTVLCOPT:input-slave="));
         assert!(m3u.contains("http://127.0.0.1:8090/stream/Title%2002.m2ts?link=deadbeef&index=10000002&play\n"));
     }
 

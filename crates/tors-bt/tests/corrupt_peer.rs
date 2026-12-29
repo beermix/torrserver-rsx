@@ -219,8 +219,6 @@ async fn corrupt_zero_seeder_is_banned_and_stream_stays_clean() {
         disable_dht: true,
         disable_utp: true,
         disable_pex: true,
-        enable_lpd: false,
-        responsive_mode: true,
         ..Default::default()
     };
     let server = BtServer::with_in_memory_store(cfg);

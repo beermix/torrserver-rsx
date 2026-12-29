@@ -72,8 +72,7 @@ fn read_cache_respects_read_only_and_invalidates() {
 #[test]
 fn settings_store_torrents_viewed_disccache_and_migration() {
     let dir = temp_dir("store");
-    let store = SettingsStore::init(&dir, false, true).unwrap();
-    assert!(store.search_wa());
+    let store = SettingsStore::init(&dir, false).unwrap();
     assert!(store.btsets().enable_virtual_discs);
     assert!(!store.btsets().show_raw_disc_files);
 

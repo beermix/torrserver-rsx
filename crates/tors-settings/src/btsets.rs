@@ -45,27 +45,6 @@ fn default_retrackers_mode() -> i32 {
     0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CategoryType {
-    #[default]
-    Default,
-    Manual,
-    All,
-    #[serde(untagged)]
-    Other(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct TorznabConfig {
-    pub host: String,
-    pub key: String,
-    pub name: String,
-    pub categories: String,
-    pub cat_type: CategoryType,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TmdbConfig {
@@ -92,9 +71,8 @@ impl Default for TmdbConfig {
 
 /// Complete TorrServer BitTorrent and runtime configuration.
 ///
-/// Field serialization uses exact Go PascalCase JSON keys.
-/// Missing fields deserialize using Go zero-values (except `EnableBonjour` and
-/// `EnableVirtualDiscs`, which default to `true`).
+/// Field serialization uses PascalCase JSON keys. Unknown legacy keys in
+/// existing config files are silently ignored during deserialization.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BtSets {
     // Cache
@@ -104,14 +82,6 @@ pub struct BtSets {
     pub reader_read_ahead: i32,
     #[serde(rename = "PreloadCache", default)]
     pub preload_cache: i32,
-
-    // Disk
-    #[serde(rename = "UseDisk", default)]
-    pub use_disk: bool,
-    #[serde(rename = "TorrentsSavePath", default)]
-    pub torrents_save_path: String,
-    #[serde(rename = "RemoveCacheOnDrop", default)]
-    pub remove_cache_on_drop: bool,
 
     // Torrent
     #[serde(rename = "ForceEncrypt", default)]
@@ -126,24 +96,6 @@ pub struct BtSets {
     pub torrent_disconnect_timeout: i32,
     #[serde(rename = "EnableDebug", default)]
     pub enable_debug: bool,
-
-    // DLNA & Bonjour
-    #[serde(rename = "EnableDLNA", default)]
-    pub enable_dlna: bool,
-    #[serde(rename = "EnableBonjour", default = "default_true")]
-    pub enable_bonjour: bool,
-    #[serde(rename = "FriendlyName", default)]
-    pub friendly_name: String,
-
-    // Rutor
-    #[serde(rename = "EnableRutorSearch", default)]
-    pub enable_rutor_search: bool,
-
-    // Torznab
-    #[serde(rename = "EnableTorznabSearch", default)]
-    pub enable_torznab_search: bool,
-    #[serde(rename = "TorznabUrls", default)]
-    pub torznab_urls: Option<Vec<TorznabConfig>>,
 
     // TMDB
     #[serde(rename = "TMDBSettings", default)]
@@ -173,12 +125,6 @@ pub struct BtSets {
     #[serde(rename = "PeersListenPort", default)]
     pub peers_listen_port: i32,
 
-    // LPD
-    #[serde(rename = "EnableLPD", default)]
-    pub enable_lpd: bool,
-    #[serde(rename = "LPDIPv6", default)]
-    pub lpd_ipv6: bool,
-
     // HTTPS
     #[serde(rename = "SslPort", default)]
     pub ssl_port: i32,
@@ -186,14 +132,6 @@ pub struct BtSets {
     pub ssl_cert: String,
     #[serde(rename = "SslKey", default)]
     pub ssl_key: String,
-
-    // Reader
-    #[serde(rename = "ResponsiveMode", default)]
-    pub responsive_mode: bool,
-
-    // FS
-    #[serde(rename = "ShowFSActiveTorr", default)]
-    pub show_fs_active_torr: bool,
 
     // Storage preferences
     #[serde(rename = "StoreSettingsInJson", default)]
@@ -209,7 +147,7 @@ pub struct BtSets {
     #[serde(rename = "MergeAllM3U", default)]
     pub merge_all_m3u: bool,
 
-    // Virtual Discs (ToRSServer / MatriX.153+ virtual disc design)
+    // Virtual Discs
     #[serde(rename = "EnableVirtualDiscs", default = "default_true")]
     pub enable_virtual_discs: bool,
     #[serde(rename = "ShowRawDiscFiles", default)]
@@ -217,28 +155,17 @@ pub struct BtSets {
 }
 
 impl Default for BtSets {
-    /// Returns the Go `SetDefaultConfig()` defaults plus `EnableVirtualDiscs: true`
-    /// and `ShowRawDiscFiles: false`.
     fn default() -> Self {
         Self {
             cache_size: DEFAULT_CACHE_SIZE,
             reader_read_ahead: DEFAULT_READER_READ_AHEAD,
             preload_cache: DEFAULT_PRELOAD_CACHE,
-            use_disk: false,
-            torrents_save_path: String::new(),
-            remove_cache_on_drop: false,
             force_encrypt: false,
             retrackers_mode: 1,
             trackers_list_url: String::new(),
             default_trackers: DEFAULT_TRACKERS_TEXT.to_string(),
             torrent_disconnect_timeout: DEFAULT_DISCONNECT_TIMEOUT,
             enable_debug: false,
-            enable_dlna: false,
-            enable_bonjour: true,
-            friendly_name: String::new(),
-            enable_rutor_search: false,
-            enable_torznab_search: false,
-            torznab_urls: None,
             tmdb_settings: TmdbConfig::default(),
             enable_ipv6: false,
             disable_tcp: false,
@@ -251,13 +178,9 @@ impl Default for BtSets {
             upload_rate_limit: 0,
             connections_limit: DEFAULT_CONNECTIONS_LIMIT,
             peers_listen_port: 0,
-            enable_lpd: true,
-            lpd_ipv6: false,
             ssl_port: 0,
             ssl_cert: String::new(),
             ssl_key: String::new(),
-            responsive_mode: true,
-            show_fs_active_torr: true,
             store_settings_in_json: true,
             store_viewed_in_json: false,
             track_timecode: false,
@@ -269,7 +192,7 @@ impl Default for BtSets {
 }
 
 impl BtSets {
-    /// Applies failsafe defaults and clamping matching Go `SetBTSets()`.
+    /// Applies failsafe defaults and clamping.
     pub fn normalize(&mut self) {
         if self.cache_size == 0 {
             self.cache_size = DEFAULT_CACHE_SIZE;
@@ -283,18 +206,14 @@ impl BtSets {
         self.reader_read_ahead = self.reader_read_ahead.clamp(5, 100);
         self.preload_cache = self.preload_cache.clamp(0, 100);
 
-        if self.torrents_save_path.is_empty() {
-            self.use_disk = false;
-        }
         if self.tmdb_settings.api_url.is_empty() {
             self.tmdb_settings = TmdbConfig::default();
         }
     }
 
-    /// Parses `BTSets` from JSON bytes and runs migrations matching Go `loadBTSets()`:
+    /// Parses `BTSets` from JSON bytes and runs migrations:
     /// - Clamps `ReaderReadAHead` lower bound to 5.
     /// - Populates default `TMDBSettings` when `APIURL` is empty.
-    /// - Defaults `EnableBonjour` to `true` when the key is absent.
     /// - Defaults `EnableVirtualDiscs` to `true` when the key is absent.
     /// - Populates `DefaultTrackers` when both tracker list fields are empty.
     pub fn from_json_bytes_migrated(buf: &[u8]) -> Result<Self, serde_json::Error> {
@@ -306,9 +225,6 @@ impl BtSets {
             sets.tmdb_settings = TmdbConfig::default();
         }
         if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(buf) {
-            if !map.contains_key("EnableBonjour") {
-                sets.enable_bonjour = true;
-            }
             if !map.contains_key("EnableVirtualDiscs") {
                 sets.enable_virtual_discs = true;
             }
@@ -319,7 +235,7 @@ impl BtSets {
         Ok(sets)
     }
 
-    /// Serializes to compact JSON matching Go `(*BTSets).String()`.
+    /// Serializes to compact JSON.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json::to_vec(self)
     }
@@ -330,7 +246,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_go() {
+    fn defaults_are_sane() {
         let s = BtSets::default();
         assert_eq!(s.cache_size, 64 * 1024 * 1024);
         assert_eq!(s.preload_cache, 50);
@@ -339,13 +255,8 @@ mod tests {
         assert_eq!(s.default_trackers, DEFAULT_TRACKERS_TEXT);
         assert_eq!(s.torrent_disconnect_timeout, 30);
         assert_eq!(s.reader_read_ahead, 95);
-        assert!(s.responsive_mode);
-        assert!(s.show_fs_active_torr);
         assert!(s.store_settings_in_json);
         assert!(!s.store_viewed_in_json);
-        assert!(s.enable_lpd);
-        assert!(!s.lpd_ipv6);
-        assert!(s.enable_bonjour);
         assert!(!s.merge_all_m3u);
         assert!(s.enable_virtual_discs);
         assert!(!s.show_raw_disc_files);
@@ -355,14 +266,13 @@ mod tests {
     }
 
     #[test]
-    fn migrate_legacy_config_enables_bonjour_and_virtual_discs_and_trackers() {
-        let raw = br#"{"CacheSize":524288000,"ConnectionsLimit":180,"PeersListenPort":2022,"ReaderReadAHead":2}"#;
+    fn migrate_legacy_config_ignores_removed_fields_and_enables_virtual_discs() {
+        let raw = br#"{"CacheSize":524288000,"ConnectionsLimit":180,"PeersListenPort":2022,"ReaderReadAHead":2,"EnableDLNA":true,"EnableRutorSearch":true,"ResponsiveMode":false,"UseDisk":true,"EnableLPD":true,"ShowFSActiveTorr":true}"#;
         let sets = BtSets::from_json_bytes_migrated(raw).unwrap();
         assert_eq!(sets.cache_size, 524288000);
         assert_eq!(sets.connections_limit, 180);
         assert_eq!(sets.peers_listen_port, 2022);
         assert_eq!(sets.reader_read_ahead, 5);
-        assert!(sets.enable_bonjour);
         assert!(sets.enable_virtual_discs);
         assert!(!sets.show_raw_disc_files);
         assert_eq!(sets.default_trackers, DEFAULT_TRACKERS_TEXT);
@@ -371,9 +281,8 @@ mod tests {
 
     #[test]
     fn explicit_false_preserved_on_migration() {
-        let raw = br#"{"EnableBonjour":false,"EnableVirtualDiscs":false,"ShowRawDiscFiles":true,"TrackersListURL":"https://example.com/t.txt"}"#;
+        let raw = br#"{"EnableVirtualDiscs":false,"ShowRawDiscFiles":true,"TrackersListURL":"https://example.com/t.txt"}"#;
         let sets = BtSets::from_json_bytes_migrated(raw).unwrap();
-        assert!(!sets.enable_bonjour);
         assert!(!sets.enable_virtual_discs);
         assert!(sets.show_raw_disc_files);
         assert!(sets.default_trackers.is_empty());
@@ -387,8 +296,6 @@ mod tests {
             torrent_disconnect_timeout: 0,
             reader_read_ahead: 150,
             preload_cache: -5,
-            use_disk: true,
-            torrents_save_path: String::new(),
             tmdb_settings: TmdbConfig {
                 api_key: String::new(),
                 api_url: String::new(),
@@ -403,7 +310,6 @@ mod tests {
         assert_eq!(s.torrent_disconnect_timeout, DEFAULT_DISCONNECT_TIMEOUT);
         assert_eq!(s.reader_read_ahead, 100);
         assert_eq!(s.preload_cache, 0);
-        assert!(!s.use_disk);
         assert_eq!(s.tmdb_settings.api_url, DEFAULT_TMDB_API_URL);
 
         s.reader_read_ahead = 1;

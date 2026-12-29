@@ -79,14 +79,11 @@ fn test_dto_exact_go_wire_parity() {
 #[tokio::test]
 async fn test_real_backend_full_api_and_clean_shutdown() {
     let dir = TempDir::new("real_backend");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let mut sets = store.btsets();
     sets.disable_dht = true;
     sets.disable_utp = true;
     sets.disable_upnp = true;
-    sets.enable_lpd = false;
-    sets.enable_bonjour = false;
-    sets.enable_dlna = false;
     sets.retrackers_mode = 2; // remove trackers for isolated offline test
     store.set_btsets(sets);
 
@@ -232,13 +229,11 @@ async fn test_real_backend_full_api_and_clean_shutdown() {
     assert_eq!(vlist[0]["file_index"], 1);
     assert!(vlist[0].get("timecode").is_some());
 
-    // 8. GET /ffp/status, /waf, /storage/settings, /tmdb/settings, /gst/settings
+    // 8. GET /ffp/status, /storage/settings, /tmdb/settings
     for uri in [
         "/ffp/status",
-        "/waf",
         "/storage/settings",
         "/tmdb/settings",
-        "/gst/settings",
     ] {
         let (s, _) = read_json(
             app.clone()
@@ -258,13 +253,12 @@ async fn test_real_backend_full_api_and_clean_shutdown() {
 #[test]
 fn test_real_disc_resolver_cache_and_invalidate() {
     let dir = TempDir::new("real_disc");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let resolver = RealDiscResolver::new(store.clone());
 
     let bt_cfg = BtConfig {
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let bt = BtServer::with_in_memory_store(bt_cfg);
@@ -365,16 +359,13 @@ async fn spawn_simple_seeder(
 async fn stream_preload_blocks_and_stat_returns_fresh_telemetry() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let dir = TempDir::new("stream_preload");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let mut sets = store.btsets();
     sets.cache_size = 512 * 1024;
     sets.preload_cache = 100;
     sets.disable_dht = true;
     sets.disable_utp = true;
     sets.disable_upnp = true;
-    sets.enable_lpd = false;
-    sets.enable_bonjour = false;
-    sets.enable_dlna = false;
     sets.retrackers_mode = 2;
     store.set_btsets(sets);
 
@@ -471,15 +462,12 @@ async fn stream_preload_blocks_and_stat_returns_fresh_telemetry() {
 #[tokio::test]
 async fn torrent_disconnect_timeout_closes_idle_stream_torrent() {
     let dir = TempDir::new("idle_timeout");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let mut sets = store.btsets();
     sets.torrent_disconnect_timeout = 2;
     sets.disable_dht = true;
     sets.disable_utp = true;
     sets.disable_upnp = true;
-    sets.enable_lpd = false;
-    sets.enable_bonjour = false;
-    sets.enable_dlna = false;
     sets.retrackers_mode = 2;
     store.set_btsets(sets);
 
@@ -535,7 +523,7 @@ async fn torrent_disconnect_timeout_closes_idle_stream_torrent() {
 async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let dir = TempDir::new("vdisc_preload");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let mut sets = store.btsets();
     sets.cache_size = 512 * 1024;
     sets.preload_cache = 100;
@@ -544,9 +532,6 @@ async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
     sets.disable_dht = true;
     sets.disable_utp = true;
     sets.disable_upnp = true;
-    sets.enable_lpd = false;
-    sets.enable_bonjour = false;
-    sets.enable_dlna = false;
     sets.retrackers_mode = 2;
     store.set_btsets(sets);
 
@@ -725,16 +710,13 @@ async fn test_http_next_episode_prefetch_instant_switch() {
     .await;
 
     let dir = TempDir::new("http_next_ep");
-    let store = SettingsStore::init(&dir.0, false, false).unwrap();
+    let store = SettingsStore::init(&dir.0, false).unwrap();
     let mut sets = store.btsets();
     sets.cache_size = 8 * 1024 * 1024;
     sets.preload_cache = 25;
     sets.disable_dht = true;
     sets.disable_utp = true;
     sets.disable_upnp = true;
-    sets.enable_lpd = false;
-    sets.enable_bonjour = false;
-    sets.enable_dlna = false;
     sets.retrackers_mode = 2;
     store.set_btsets(sets);
 

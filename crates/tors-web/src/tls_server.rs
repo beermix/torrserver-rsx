@@ -24,7 +24,6 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt as _;
 
 use crate::sslcerts::CertLoader;
-use crate::waf::ClientAddr;
 
 /// First byte of every TLS ClientHello record.
 pub const TLS_RECORD_HANDSHAKE: u8 = 0x16;
@@ -178,10 +177,10 @@ impl TlsErrorThrottle {
     }
 }
 
-/// Serve a single HTTP connection over `io` using `router`, injecting `ClientAddr(peer)`.
+/// Serve a single HTTP connection over `io` using `router`.
 async fn serve_conn<I>(
     io: I,
-    peer: SocketAddr,
+    _peer: SocketAddr,
     router: Router,
     is_tls: bool,
 ) where
@@ -189,7 +188,6 @@ async fn serve_conn<I>(
 {
     let svc = tower::service_fn(move |mut req: Request<Incoming>| {
         let r = router.clone();
-        req.extensions_mut().insert(ClientAddr(peer));
         req.extensions_mut().insert(IsTlsConnection(is_tls));
         async move {
             let (parts, body) = req.into_parts();
@@ -210,7 +208,7 @@ pub struct IsTlsConnection(pub bool);
 /// Serve a plain HTTP connection that redirects non-media (or all) paths to HTTPS.
 async fn serve_redirect_conn(
     io: TcpStream,
-    peer: SocketAddr,
+    _peer: SocketAddr,
     router: Option<Router>, // Some(router) when --http-media is enabled
     ssl_port: String,
 ) {
@@ -221,7 +219,6 @@ async fn serve_redirect_conn(
             let path = req.uri().path().to_string();
             if let Some(media_router) = r {
                 if is_media_path(&path) {
-                    req.extensions_mut().insert(ClientAddr(peer));
                     req.extensions_mut().insert(IsTlsConnection(false));
                     let (parts, body) = req.into_parts();
                     let req = Request::from_parts(parts, Body::new(body));

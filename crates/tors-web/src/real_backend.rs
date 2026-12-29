@@ -1,12 +1,8 @@
-//! Complete production wiring connecting all 7 crates:
-//! `tors-settings`, `tors-bt`, `tors-disc`, `tors-media`, `tors-discovery`, `tors-integrations`.
-//!
-//! Zero stubs or in-memory placeholders.
+//! Production wiring connecting `tors-settings`, `tors-bt`, `tors-disc`, and `tors-media`.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -21,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use tors_bt::{
-    build_http_client, open_torrent_file, parse_from_bytes, parse_link as bt_parse_link, BtConfig,
+    open_torrent_file, parse_from_bytes, parse_link as bt_parse_link, BtConfig,
     BtServer, Cache, CacheState, DiscResolver, ProxyMode, SettingsTorrentStore, SyncTorrReader,
     Torrent, TorrentFileStat, TorrentStatus,
 };
@@ -30,27 +26,16 @@ use tors_disc::{
     serialize_disc_plan, DiscError, DiscPlan, FileOpener, FileReader, RawFile, TorrentFileSource,
     VirtualEntry, VirtualStreamReader, DEFAULT_STREAM_READAHEAD, ID_BASE_BDMV,
 };
-use tors_discovery::bonjour::{run_bonjour_announcer, BonjourConfig};
-use tors_discovery::dlna::{run_dlna_server, DlnaBackend, DlnaConfig, DlnaFileStat, DlnaTorrent};
-use tors_discovery::rutor::RutorStore;
-use tors_discovery::torznab::{
-    CategoryType as DiscoveryCategoryType, TorznabClient, TorznabConfig as DiscoveryTorznabConfig,
-};
-use tors_integrations::tgbot::{run_tg_bot, BotBackend, TgBotConfig, TgTorrentInfo};
 use tors_media::ffprobe;
-use tors_media::gstreamer::{
-    apply_settings_request, GStreamerConfig, GStreamerSettingsRequest, GStreamerSettingsResponse,
-};
-use tors_media::subs;
-use tors_settings::{BtSets, CategoryType as SettingsCategoryType, ExecArgs, SettingsStore, Viewed};
+use tors_settings::{BtSets, ExecArgs, SettingsStore, Viewed};
 
 use crate::backend::{
-    BtSetsDto, CacheStateDto, ItemStateDto, OpenedStream, ReaderStateDto, SubTrackDto,
-    TorrentFileStatDto, TorrentSearchResultDto, TorrentStatusDto, ViewedEntryDto, WebBackend,
+    BtSetsDto, CacheStateDto, ItemStateDto, OpenedStream, ReaderStateDto,
+    TorrentFileStatDto, TorrentStatusDto, ViewedEntryDto, WebBackend,
 };
 use crate::link::TorrentLinkSpec;
 use crate::range::AsyncSeekRead;
-use crate::{run_server_with_backend, tls_server, ServerConfig, VERSION};
+use crate::{run_server_with_backend, ServerConfig, VERSION};
 
 const DISC_ERROR_COOLDOWN: Duration = Duration::from_secs(30);
 const DISC_RESOLVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -618,140 +603,15 @@ impl AsyncSeek for AsyncVirtualReader {
     }
 }
 
-// --- Background Service Adapters (DLNA & Telegram Bot) ---
-
-struct RealDlnaBackend {
-    bt: Arc<BtServer>,
-}
-
-impl DlnaBackend for RealDlnaBackend {
-    fn list_torrents(&self) -> Vec<DlnaTorrent> {
-        self.bt
-            .list_torrents()
-            .into_iter()
-            .map(|t| {
-                let st = t.status();
-                DlnaTorrent {
-                    hash: st.hash,
-                    title: st.title,
-                    name: st.name,
-                    category: st.category,
-                    poster: st.poster,
-                    timestamp: st.timestamp,
-                    loaded: st.stat == tors_bt::TorrentStat::TorrentWorking,
-                }
-            })
-            .collect()
-    }
-
-    fn get_torrent_files(&self, hash: &str) -> Option<Vec<DlnaFileStat>> {
-        let t = self.bt.get_torrent(hash)?;
-        let st = t.status();
-        Some(
-            st.file_stats
-                .into_iter()
-                .map(|f| DlnaFileStat {
-                    id: f.id,
-                    path: f.path,
-                    length: f.length,
-                })
-                .collect(),
-        )
-    }
-}
-
-struct RealBotBackend {
-    bt: Arc<BtServer>,
-}
-
-impl RealBotBackend {
-    fn to_info(t: &Torrent) -> TgTorrentInfo {
-        let st = t.status();
-        let cs = t.cache_state();
-        TgTorrentInfo {
-            hash: st.hash,
-            title: st.title,
-            size: st.torrent_size.max(0) as u64,
-            stat_string: st.stat_string,
-            download_speed: st.download_speed,
-            upload_speed: st.upload_speed,
-            active_peers: st.active_peers,
-            connected_seeders: st.connected_seeders,
-            cache_filled: cs.as_ref().map(|c| c.filled.max(0) as u64).unwrap_or(0),
-            cache_capacity: cs.as_ref().map(|c| c.capacity.max(0) as u64).unwrap_or(0),
-            readers: cs.as_ref().map(|c| c.readers.len()).unwrap_or(0),
-        }
-    }
-}
-
-impl BotBackend for RealBotBackend {
-    fn list_torrents<'a>(&'a self) -> tors_integrations::BoxFuture<'a, Vec<TgTorrentInfo>> {
-        Box::pin(async move {
-            self.bt
-                .list_torrents()
-                .into_iter()
-                .map(|t| Self::to_info(&t))
-                .collect()
-        })
-    }
-
-    fn add_torrent<'a>(
-        &'a self,
-        link: &'a str,
-    ) -> tors_integrations::BoxFuture<'a, Result<TgTorrentInfo, String>> {
-        let link = link.to_string();
-        Box::pin(async move {
-            let spec = bt_parse_link(&link, None).await.map_err(|e| e.to_string())?;
-            let torr = self
-                .bt
-                .add_torrent(spec, "", "", "", "")
-                .map_err(|e| e.to_string())?;
-            if torr.got_info().await {
-                self.bt.save_torrent_to_db(&torr).await;
-            }
-            Ok(Self::to_info(&torr))
-        })
-    }
-
-    fn delete_torrent<'a>(
-        &'a self,
-        hash: &'a str,
-    ) -> tors_integrations::BoxFuture<'a, Result<(), String>> {
-        let hash = hash.to_string();
-        Box::pin(async move {
-            if self.bt.rem_torrent(&hash) {
-                Ok(())
-            } else {
-                Err("failed to remove torrent".to_string())
-            }
-        })
-    }
-
-    fn get_status<'a>(&'a self, hash: &'a str) -> tors_integrations::BoxFuture<'a, Option<TgTorrentInfo>> {
-        let hash = hash.to_string();
-        Box::pin(async move { self.bt.get_torrent(&hash).map(|t| Self::to_info(&t)) })
-    }
-}
-
 // --- Production `RealBackend` ---
 
-struct ServiceHandles {
-    dlna_tx: Option<watch::Sender<bool>>,
-    bonjour_tx: Option<watch::Sender<bool>>,
-    tgbot_tx: Option<watch::Sender<bool>>,
-}
-
-/// Production `WebBackend` wiring all ToRSServer subsystems together.
+/// Production `WebBackend` wiring all TorrServer rsx subsystems together.
 pub struct RealBackend {
     pub store: Arc<SettingsStore>,
     pub args: ExecArgs,
     pub config: ServerConfig,
     pub bt: Arc<BtServer>,
     pub disc: Arc<RealDiscResolver>,
-    pub rutor: Arc<RutorStore>,
-    pub torznab: TorznabClient,
-    gst_config: RwLock<GStreamerConfig>,
-    services: Mutex<ServiceHandles>,
     shutdown_flag: RwLock<bool>,
 }
 
@@ -770,39 +630,17 @@ impl RealBackend {
         bt.set_disc_resolver(Some(disc.clone()));
         bt.connect().await?;
 
-        let proxy_url = config
-            .proxy_url
-            .as_deref()
-            .filter(|s| !s.is_empty());
-        let http = build_http_client(
-            Duration::from_secs(30),
-            proxy_url,
-            &format!("TorrServer/{VERSION}"),
-        )?;
-
-        let backend = Arc::new(Self {
+        Ok(Arc::new(Self {
             store,
             args,
             config,
             bt,
             disc,
-            rutor: Arc::new(RutorStore::new(true)),
-            torznab: TorznabClient::new(http, VERSION),
-            gst_config: RwLock::new(GStreamerConfig::default()),
-            services: Mutex::new(ServiceHandles {
-                dlna_tx: None,
-                bonjour_tx: None,
-                tgbot_tx: None,
-            }),
             shutdown_flag: RwLock::new(false),
-        });
-
-        backend.start_or_restart_services();
-        backend.start_tgbot_if_configured();
-        Ok(backend)
+        }))
     }
 
-    /// Adds a local `.torrent` file (used by `tors-cli`'s `watch_dir` hook).
+    /// Adds a local `.torrent` file.
     pub async fn add_torrent_file(&self, path: &Path) -> anyhow::Result<()> {
         let spec = open_torrent_file(path)?;
         let torr = self.bt.add_torrent(spec, "", "", "", "")?;
@@ -812,135 +650,9 @@ impl RealBackend {
         Ok(())
     }
 
-    /// Starts or restarts DLNA and Bonjour background tasks according to current `BtSets`.
-    pub fn start_or_restart_services(&self) {
-        let sets = self.store.btsets();
-        let mut svc = self.services.lock();
-
-        if let Some(tx) = svc.dlna_tx.take() {
-            let _ = tx.send(true);
-        }
-        if sets.enable_dlna {
-            let (tx, rx) = watch::channel(false);
-            let cfg = DlnaConfig {
-                friendly_name: if sets.friendly_name.is_empty() {
-                    "TorrServer".to_string()
-                } else {
-                    sets.friendly_name.clone()
-                },
-                http_port: self.config.port.clone(),
-                ssl_port: self.config.ssl_port.clone(),
-                ssl_enabled: self.config.ssl,
-                force_https: self.config.force_https,
-                https_only: self.config.https_only,
-                http_media: self.config.http_media,
-                enable_debug: sets.enable_debug,
-                ..Default::default()
-            };
-            let adv_ip = tls_server::get_local_ips()
-                .into_iter()
-                .find_map(|s| s.parse::<Ipv4Addr>().ok())
-                .unwrap_or(Ipv4Addr::LOCALHOST);
-            let dlna_backend: Arc<dyn DlnaBackend> = Arc::new(RealDlnaBackend {
-                bt: Arc::clone(&self.bt),
-            });
-            tokio::spawn(async move {
-                let _ = run_dlna_server(dlna_backend, cfg, adv_ip, rx).await;
-            });
-            svc.dlna_tx = Some(tx);
-        }
-
-        if let Some(tx) = svc.bonjour_tx.take() {
-            let _ = tx.send(true);
-        }
-        if sets.enable_bonjour {
-            let (tx, rx) = watch::channel(false);
-            let bcfg = BonjourConfig {
-                friendly_name: if sets.friendly_name.is_empty() {
-                    "TorrServer".to_string()
-                } else {
-                    sets.friendly_name.clone()
-                },
-                mdns_hostname: self.args.mdns_hostname.clone(),
-                mdns_interfaces: self.args.mdns_interfaces.clone(),
-                http_enabled: self.args.http_enabled(),
-                http_port: self.config.port.parse().unwrap_or(8090),
-                ssl_enabled: self.config.ssl,
-                ssl_port: self.config.ssl_port.parse().unwrap_or(8091),
-                version: VERSION.to_string(),
-                ..Default::default()
-            };
-            let sys_host = std::env::var("HOSTNAME")
-                .or_else(|_| std::env::var("COMPUTERNAME"))
-                .unwrap_or_else(|_| "torrserver".to_string());
-            let ips = tls_server::get_local_ips()
-                .into_iter()
-                .filter_map(|s| s.parse().ok())
-                .collect();
-            tokio::spawn(async move {
-                let _ = run_bonjour_announcer(bcfg, sys_host, ips, rx).await;
-            });
-            svc.bonjour_tx = Some(tx);
-        }
-    }
-
-    fn start_tgbot_if_configured(&self) {
-        if self.args.tg_token.trim().is_empty() {
-            return;
-        }
-        let Ok(http) = build_http_client(
-            Duration::from_secs(60),
-            self.config.proxy_url.as_deref().filter(|s| !s.is_empty()),
-            &format!("TorrServer/{VERSION}"),
-        ) else {
-            return;
-        };
-        let (tx, rx) = watch::channel(false);
-        let cfg = TgBotConfig::new(self.args.tg_token.clone());
-        let bot_backend = RealBotBackend {
-            bt: Arc::clone(&self.bt),
-        };
-        tokio::spawn(async move {
-            let _ = run_tg_bot(cfg, http, bot_backend, rx).await;
-        });
-        self.services.lock().tgbot_tx = Some(tx);
-    }
-
-    /// Gracefully stops background services and disconnects the BitTorrent engine.
+    /// Gracefully disconnects the BitTorrent engine.
     pub fn shutdown(&self) {
-        {
-            let mut svc = self.services.lock();
-            if let Some(tx) = svc.dlna_tx.take() {
-                let _ = tx.send(true);
-            }
-            if let Some(tx) = svc.bonjour_tx.take() {
-                let _ = tx.send(true);
-            }
-            if let Some(tx) = svc.tgbot_tx.take() {
-                let _ = tx.send(true);
-            }
-        }
         self.bt.disconnect();
-    }
-
-    fn torznab_configs(&self) -> Vec<DiscoveryTorznabConfig> {
-        self.store
-            .btsets()
-            .torznab_urls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| DiscoveryTorznabConfig {
-                host: c.host,
-                key: c.key,
-                name: c.name,
-                categories: c.categories,
-                cat_type: match c.cat_type {
-                    SettingsCategoryType::Manual => DiscoveryCategoryType::Manual,
-                    SettingsCategoryType::All => DiscoveryCategoryType::All,
-                    _ => DiscoveryCategoryType::Default,
-                },
-            })
-            .collect()
     }
 }
 
@@ -1059,27 +771,6 @@ fn cache_state_to_dto(t: &Torrent, cs: CacheState) -> CacheStateDto {
     }
 }
 
-fn search_detail_to_dto(d: tors_discovery::TorrentDetails) -> TorrentSearchResultDto {
-    TorrentSearchResultDto {
-        title: d.title,
-        name: d.name,
-        names: d.names,
-        categories: d.categories,
-        size: d.size,
-        create_date: d.create_date.to_rfc3339(),
-        tracker: d.tracker,
-        link: d.link,
-        year: d.year,
-        peer: d.peer,
-        seed: d.seed,
-        magnet: d.magnet,
-        hash: d.hash,
-        imdb_id: d.imdb_id,
-        video_quality: d.video_quality,
-        audio_quality: d.audio_quality,
-    }
-}
-
 impl WebBackend for RealBackend {
     fn get_settings(&self) -> BtSetsDto {
         btsets_to_dto(&self.store.btsets())
@@ -1091,12 +782,9 @@ impl WebBackend for RealBackend {
         self.store.set_btsets(bt_sets.clone());
         let old_cfg = BtConfig::from_settings(&prev, &self.args, &self.config.path);
         let new_bt_cfg = BtConfig::from_settings(&bt_sets, &self.args, &self.config.path);
-        // Apply hot fields (responsive_mode, preload_cache, torrent_disconnect_timeout) synchronously.
+        // Apply hot fields (preload_cache, torrent_disconnect_timeout) synchronously.
         self.bt.set_hot_config(new_bt_cfg.clone());
         let bt_changed = old_cfg.cache_size != new_bt_cfg.cache_size
-            || old_cfg.use_disk != new_bt_cfg.use_disk
-            || old_cfg.torrents_save_path != new_bt_cfg.torrents_save_path
-            || old_cfg.remove_cache_on_drop != new_bt_cfg.remove_cache_on_drop
             || old_cfg.force_encrypt != new_bt_cfg.force_encrypt
             || old_cfg.retrackers_mode != new_bt_cfg.retrackers_mode
             || old_cfg.trackers_list_url != new_bt_cfg.trackers_list_url
@@ -1113,8 +801,6 @@ impl WebBackend for RealBackend {
             || old_cfg.connections_limit != new_bt_cfg.connections_limit
             || (self.args.torrent_addr.is_empty()
                 && old_cfg.peers_listen_port != new_bt_cfg.peers_listen_port)
-            || old_cfg.enable_lpd != new_bt_cfg.enable_lpd
-            || old_cfg.lpd_ipv6 != new_bt_cfg.lpd_ipv6
             || old_cfg.enable_virtual_discs != new_bt_cfg.enable_virtual_discs
             || old_cfg.show_raw_disc_files != new_bt_cfg.show_raw_disc_files;
         if bt_changed {
@@ -1280,7 +966,7 @@ impl WebBackend for RealBackend {
                     }
 
                     let handle = tokio::runtime::Handle::current();
-                    let responsive = self.store.btsets().responsive_mode;
+                    let responsive = true;
                     let piece_len = torr
                         .meta()
                         .map(|m| m.piece_length)
@@ -1457,7 +1143,7 @@ impl WebBackend for RealBackend {
                         handle,
                         cancel: cancel.clone(),
                     });
-                    let responsive = self.store.btsets().responsive_mode;
+                    let responsive = true;
                     let reader = open_virtual_reader_with_options(
                         opener,
                         &entry,
@@ -1551,95 +1237,6 @@ impl WebBackend for RealBackend {
             .collect()
     }
 
-    fn list_subtitles(
-        &self,
-        hash: &str,
-        video_id: i32,
-        files: &[TorrentFileStatDto],
-    ) -> Vec<SubTrackDto> {
-        let sub_files: Vec<subs::FileInfo> = files
-            .iter()
-            .map(|f| subs::FileInfo {
-                index: f.id,
-                path: f.path.replace('\\', "/"),
-                size: f.length,
-            })
-            .collect();
-        let Some(video) = sub_files.iter().find(|f| f.index == video_id) else {
-            return Vec::new();
-        };
-        if !subs::is_video(&video.path) {
-            return Vec::new();
-        }
-        let base = format!("/subs/{hash}/{video_id}");
-        subs::match_subs(video, &sub_files)
-            .into_iter()
-            .map(|t| SubTrackDto {
-                file_index: t.file_index,
-                name: t.name,
-                format: t.format,
-                lang: t.lang,
-                label: t.title,
-                url: format!("{base}?track={}", t.file_index),
-            })
-            .collect()
-    }
-
-    fn convert_subtitle(
-        &self,
-        raw: &[u8],
-        format: &str,
-        output_format: &str,
-        encoding: &str,
-    ) -> anyhow::Result<(Vec<u8>, String)> {
-        let text = if raw.is_empty() {
-            String::new()
-        } else if output_format.eq_ignore_ascii_case("original") {
-            subs::decode(raw)
-        } else {
-            subs::to_vtt(raw, format)?
-        };
-        let (out, charset) = subs::encode(&text, encoding)?;
-        Ok((out, charset.to_string()))
-    }
-
-    fn rutor_search(&self, query: &str) -> BoxFuture<'_, Vec<TorrentSearchResultDto>> {
-        let query = query.to_string();
-        let rutor = Arc::clone(&self.rutor);
-        Box::pin(async move {
-            rutor
-                .search(&query)
-                .into_iter()
-                .map(search_detail_to_dto)
-                .collect()
-        })
-    }
-
-    fn torznab_search(
-        &self,
-        query: &str,
-        index: i32,
-    ) -> BoxFuture<'_, Vec<TorrentSearchResultDto>> {
-        let query = query.to_string();
-        let configs = self.torznab_configs();
-        let client = self.torznab.clone();
-        Box::pin(async move {
-            client
-                .search(&configs, &query, index as isize)
-                .await
-                .into_iter()
-                .map(search_detail_to_dto)
-                .collect()
-        })
-    }
-
-    fn torznab_test(&self, host: &str, key: &str) -> BoxFuture<'_, anyhow::Result<()>> {
-        let host = host.to_string();
-        let key = key.to_string();
-        let client = self.torznab.clone();
-        Box::pin(async move { client.test(&host, &key).await.map_err(|e| anyhow::anyhow!("{e}")) })
-    }
-
     fn ffprobe_available(&self) -> bool {
         ffprobe::available()
     }
@@ -1652,34 +1249,9 @@ impl WebBackend for RealBackend {
         })
     }
 
-    fn gst_settings_get(&self) -> serde_json::Value {
-        let _ = &self.gst_config;
-        serde_json::to_value(GStreamerSettingsResponse::stub()).unwrap_or_default()
-    }
-
-    fn gst_settings_update(
-        &self,
-        req: serde_json::Value,
-    ) -> Result<serde_json::Value, (u16, String)> {
-        let parsed: GStreamerSettingsRequest = serde_json::from_value(req)
-            .map_err(|e| (400, e.to_string()))?;
-        let updated = apply_settings_request(parsed, self.store.is_read_only())
-            .map_err(|e| match e {
-                tors_media::GStreamerError::ReadOnly => (403, e.to_string()),
-                tors_media::GStreamerError::NotBuiltIn => (404, e.to_string()),
-                _ => (400, e.to_string()),
-            })?;
-        *self.gst_config.write() = updated;
-        Ok(serde_json::json!({ "status": "ok" }))
-    }
-
-    fn restart_services(&self) {
-        self.start_or_restart_services();
-    }
-
     fn write_status_text(&self) -> String {
         let list = self.bt.list_torrents();
-        let mut out = format!("TorrServer {VERSION}\nTorrents: {}\n", list.len());
+        let mut out = format!("{VERSION}\nTorrents: {}\n", list.len());
         for t in list {
             let st = t.status();
             out.push_str(&format!(

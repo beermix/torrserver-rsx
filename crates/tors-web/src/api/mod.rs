@@ -4,7 +4,6 @@ pub mod core;
 pub mod download;
 pub mod pages;
 pub mod playlist;
-pub mod search;
 pub mod ssl;
 pub mod stream;
 pub mod torrents;

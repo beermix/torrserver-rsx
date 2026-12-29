@@ -3,10 +3,6 @@ name = "tors-integrations"
 version.workspace = true
 edition.workspace = true
 
-[features]
-default = []
-fuse = []
-
 [dependencies]
 tors-settings.workspace = true
 anyhow.workspace = true

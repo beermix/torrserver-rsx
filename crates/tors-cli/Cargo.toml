@@ -12,7 +12,6 @@ tors-settings.workspace = true
 tors-bt.workspace = true
 tors-disc.workspace = true
 tors-media.workspace = true
-tors-discovery.workspace = true
 tors-integrations.workspace = true
 tors-web.workspace = true
 anyhow.workspace = true

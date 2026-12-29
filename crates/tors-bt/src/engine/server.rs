@@ -3,11 +3,10 @@
 //! and Go `apihelper.go`-compatible torrent lifecycle operations.
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -23,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache::{CacheStorage, TorrReader};
 use crate::config::{BtConfig, DiscResolver, InMemoryTorrentStore, TorrentDbRecord, TorrentStore};
-use crate::engine::lpd::LpdService;
+use crate::engine::dht_crawler::DhtCrawlerMux;
 use crate::engine::peer::PeerStream;
 use crate::engine::torrent::{EngineShared, Torrent};
 use crate::engine::tracker::TrackerClient;
@@ -39,8 +38,8 @@ pub(crate) const DEFAULT_DHT_BOOTSTRAP_ADDRS: &[&str] = &[
     "dht.libtorrent.org:25401",
 ];
 
-/// Max concurrent outbound uTP dial attempts across the server (prevents CGNAT UDP 5-tuple bursts).
-const MAX_CONCURRENT_UTP_DIALS: usize = 10;
+/// Max concurrent outbound uTP dial attempts across the server (bounds CGNAT UDP 5-tuple bursts).
+const MAX_CONCURRENT_UTP_DIALS: usize = 24;
 
 struct RuntimeState {
     shared: Arc<EngineShared>,
@@ -221,16 +220,16 @@ impl BtServer {
             None
         };
 
-        let (lpd, lpd_rx) = if cfg.enable_lpd {
-            match LpdService::start(listen_port, cancel.child_token()) {
-                Ok((svc, rx)) => (Some(svc), Some(rx)),
+        let dht_crawler_mux: Option<Arc<DhtCrawlerMux>> = if dht.is_some() {
+            match DhtCrawlerMux::bind(cancel.child_token()).await {
+                Ok(m) => Some(m),
                 Err(e) => {
-                    tracing::debug!("LPD startup skipped: {e}");
-                    (None, None)
+                    tracing::warn!("DHT crawler shared UDP bind failed: {e}");
+                    None
                 }
             }
         } else {
-            (None, None)
+            None
         };
 
         let torrents_ref = Arc::clone(&self.torrents);
@@ -238,7 +237,6 @@ impl BtServer {
             torrents_ref.remove_if(&hash, |_, v| v.instance_id() == inst_id);
         });
 
-        let responsive_mode = cfg.responsive_mode;
         let disconnect_timeout_secs = cfg.torrent_disconnect_timeout;
         let shared = Arc::new(EngineShared {
             config: cfg,
@@ -252,10 +250,9 @@ impl BtServer {
             dl_limiter,
             ul_limiter,
             dht,
+            dht_crawler_mux,
             utp: utp.clone(),
-            lpd,
             disc_resolver: self.disc_resolver.read().clone(),
-            responsive_mode: AtomicBool::new(responsive_mode),
             disconnect_timeout_secs: AtomicI32::new(disconnect_timeout_secs),
             on_remove,
         });
@@ -315,24 +312,6 @@ impl BtServer {
             });
         }
 
-        // Spawn LPD peer dispatch loop
-        if let Some(mut rx) = lpd_rx {
-            let torrents = Arc::clone(&self.torrents);
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = c.cancelled() => return,
-                        Some((ih, peer)) = rx.recv() => {
-                            if let Some(t) = torrents.get(&ih) {
-                                t.add_peers([peer]);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
         // Spawn periodic remote trackerslist refresh (matches Go trackersRefreshLoop: 12h)
         if retrackers_mode == 1 || retrackers_mode == 3 {
             let tm = Arc::clone(&self.trackers_mgr);
@@ -377,13 +356,9 @@ impl BtServer {
     /// Updates hot config fields synchronously without reconnecting the BitTorrent client.
     pub fn set_hot_config(&self, mut new_config: BtConfig) {
         new_config.clamp();
-        let responsive = new_config.responsive_mode;
         let timeout = new_config.torrent_disconnect_timeout;
         *self.config.write() = new_config;
         if let Some(rt) = self.runtime.read().as_ref() {
-            rt.shared
-                .responsive_mode
-                .store(responsive, Ordering::Relaxed);
             rt.shared
                 .disconnect_timeout_secs
                 .store(timeout, Ordering::Relaxed);
@@ -647,7 +622,7 @@ impl BtServer {
         }
     }
 
-    /// Removes a torrent from memory, disk cache (if `use_disk`), and persistent DB.
+    /// Removes a torrent from memory and persistent DB.
     pub fn rem_torrent(&self, hash_str: &str) -> bool {
         let cfg = self.config.read().clone();
         if cfg.read_only {
@@ -664,10 +639,6 @@ impl BtServer {
         };
 
         if closed {
-            if cfg.use_disk && !cfg.torrents_save_path.as_os_str().is_empty() {
-                let dir = cfg.torrents_save_path.join(hash.to_hex());
-                let _ = fs::remove_dir_all(dir);
-            }
             self.store.remove_torrent(hash);
         }
         closed

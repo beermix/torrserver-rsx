@@ -1,5 +1,5 @@
 //! High-level `SettingsStore` coordinating `redb`, `JsonDb`, `XPathDbRouter`, `DbReadCache`,
-//! `BtSets`, `WafStore`, `AuthStore`, `Torrents`, `Viewed`, and `DiscCache`.
+//! `BtSets`, `AuthStore`, `Torrents`, `Viewed`, and `DiscCache`.
 //!
 //! Mirrors Go `settings/settings.go` `InitSets()` without relying on mutable global statics.
 
@@ -24,7 +24,6 @@ use crate::router::XPathDbRouter;
 use crate::torrent_db::TorrentDb;
 use crate::torrserver_db::TorrServerDb;
 use crate::viewed::{list_viewed, rem_viewed, set_viewed, Viewed};
-use crate::waf::{migrate_waf_lists, WafStore};
 
 /// Storage preference response/request matching Go `/storage/settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +38,6 @@ pub struct StoragePreferences {
 pub struct SettingsStore {
     pub path: PathBuf,
     read_only: AtomicBool,
-    search_wa: AtomicBool,
     pub http_auth: AtomicBool,
     pub ssl: AtomicBool,
     pub port: RwLock<String>,
@@ -58,20 +56,16 @@ pub struct SettingsStore {
     btsets: RwLock<BtSets>,
     torrent_mu: Mutex<()>,
     migration_lock: RwLock<()>,
-    pub waf: Arc<WafStore>,
     pub auth: RwLock<Option<AuthStore>>,
 }
 
 impl SettingsStore {
-    /// Initializes storage matching Go `settings.InitSets(readOnly, searchWA)`.
-    ///
-    /// Automatically imports from Go `config.db` once if `torsserver.redb` is absent or empty,
-    /// leaving `config.db` strictly untouched.
-    pub fn init(dir: impl Into<PathBuf>, read_only: bool, search_wa: bool) -> Result<Arc<Self>> {
+    /// Initializes storage.
+    pub fn init(dir: impl Into<PathBuf>, read_only: bool) -> Result<Arc<Self>> {
         let dir = dir.into();
         let redb = Arc::new(
-            RedbStore::open_or_import(&dir, read_only)
-                .with_context(|| format!("open/import redb in {}", dir.display()))?,
+            RedbStore::open_in_dir(&dir, read_only)
+                .with_context(|| format!("open redb in {}", dir.display()))?,
         );
         let json = Arc::new(JsonDb::new(&dir));
 
@@ -89,7 +83,6 @@ impl SettingsStore {
 
         if !read_only {
             apply_clean_migrations(redb.as_ref(), json.as_ref(), settings_in_json, viewed_in_json);
-            migrate_waf_lists(&dir, read_only);
         }
 
         let router = Arc::new(XPathDbRouter::new());
@@ -121,7 +114,6 @@ impl SettingsStore {
             }
         }
 
-        let waf = Arc::new(WafStore::new(&dir, read_only));
         let auth = AuthStore::load_from_dir(&dir);
 
         tracing::info!(
@@ -133,7 +125,6 @@ impl SettingsStore {
         Ok(Arc::new(Self {
             path: dir,
             read_only: AtomicBool::new(read_only),
-            search_wa: AtomicBool::new(search_wa),
             http_auth: AtomicBool::new(false),
             ssl: AtomicBool::new(false),
             port: RwLock::new(DEFAULT_PORT.to_string()),
@@ -151,17 +142,12 @@ impl SettingsStore {
             btsets: RwLock::new(btsets),
             torrent_mu: Mutex::new(()),
             migration_lock: RwLock::new(()),
-            waf,
             auth: RwLock::new(auth),
         }))
     }
 
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed)
-    }
-
-    pub fn search_wa(&self) -> bool {
-        self.search_wa.load(Ordering::Relaxed)
     }
 
     pub fn btsets(&self) -> BtSets {

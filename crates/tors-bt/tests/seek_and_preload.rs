@@ -199,8 +199,6 @@ fn make_server(cache_size: i64, preload_cache: i32) -> Arc<BtServer> {
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
-        responsive_mode: true,
         ..Default::default()
     };
     BtServer::with_in_memory_store(cfg)
@@ -447,7 +445,6 @@ fn seek_mid_piece_requests_target_block_first() {
     );
     let cfg = BtConfig {
         cache_size: 4 << 20,
-        use_disk: false,
         ..Default::default()
     };
     let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
@@ -553,7 +550,6 @@ async fn pending_peer_queue_preserves_peers_above_half_open() {
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let server = BtServer::with_in_memory_store(cfg);
@@ -595,7 +591,6 @@ async fn fast_peer_hedges_slower_peer_within_200ms() {
     );
     let cfg = BtConfig {
         cache_size: 4 << 20,
-        use_disk: false,
         ..Default::default()
     };
     let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
@@ -628,7 +623,6 @@ async fn concurrent_get_or_activate_creates_single_torrent_instance() {
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         ..Default::default()
     };
     let server = BtServer::with_in_memory_store(cfg);

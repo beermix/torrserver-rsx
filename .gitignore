@@ -1,5 +1,7 @@
 /target/
 /dist/
+web/node_modules/
+web/build/
 *.db
 *.db-wal
 *.db-shm

@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,9 +48,6 @@ fn make_test_config(data_tag: &str, cache_size: i64, disconnect_timeout: i32) ->
         cache_size,
         reader_read_ahead: 95,
         preload_cache: 50,
-        use_disk: false,
-        torrents_save_path: PathBuf::new(),
-        remove_cache_on_drop: false,
         force_encrypt: false,
         retrackers_mode: 0,
         trackers_list_url: String::new(),
@@ -74,9 +70,6 @@ fn make_test_config(data_tag: &str, cache_size: i64, disconnect_timeout: i32) ->
         tor_addr: None,
         pub_ipv4: None,
         pub_ipv6: None,
-        enable_lpd: false,
-        lpd_ipv6: false,
-        responsive_mode: true,
         preload_next_file: true,
         proxy: None,
         data_path: dir,

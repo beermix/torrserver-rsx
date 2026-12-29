@@ -179,7 +179,7 @@ async fn test_echo_version() {
     let (status, headers, bytes) = body_bytes(resp).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8(bytes).unwrap(), VERSION);
-    assert_eq!(VERSION, concat!("MatriX.153-rs-", env!("CARGO_PKG_VERSION")));
+    assert_eq!(VERSION, "TorrServer rsx 1.4");
     assert!(headers
         .get(header::CONTENT_TYPE)
         .unwrap()
@@ -690,7 +690,7 @@ async fn test_webui_assets_cache_control_and_etag() {
         ("/", "no-cache"),
         ("/index.html", "no-cache"),
         ("/site.webmanifest", "no-cache"),
-        ("/static/js/main.79180d98.js", "public, max-age=31536000, immutable"),
+        ("/static/js/main.4bc72733.js", "public, max-age=31536000, immutable"),
     ] {
         let r = app
             .clone()
@@ -812,64 +812,4 @@ fn test_media_base_url_self_signed_vs_flags() {
     };
     let state_strict = AppState::new(cfg_strict, backend);
     assert_eq!(media_base_url(&state_strict, &headers, true), "https://192.168.1.2:8091");
-}
-
-#[tokio::test]
-async fn test_waf_api_get_post_readonly_and_auth() {
-    let dir = TempDir::new("wafapi");
-    let (app, _, _) = make_app(&dir, |_| {});
-
-    let r = app
-        .clone()
-        .oneshot(Request::builder().uri("/waf").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let (status, _, bytes) = body_bytes(r).await;
-    assert_eq!(status, StatusCode::OK);
-    let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(val["warnings"], json!([]));
-
-    // Partial POST rejected with 400 (before enabling restrictive whitelist)
-    let r = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/waf")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"whitelist":"10.0.0.0/8"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-
-    // Full POST succeeds
-    let r = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/waf")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"whitelist":"10.0.0.0/8","blacklist":"","referers":"example.com"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-
-    // Subsequent unwhitelisted request is rejected by WAF with 403
-    let r = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/waf")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"whitelist":"","blacklist":"","referers":""}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
 }

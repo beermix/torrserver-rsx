@@ -10,9 +10,7 @@ pub mod reader;
 pub mod stream_buffer;
 
 use std::collections::HashMap;
-use std::fs;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
@@ -23,7 +21,7 @@ use crate::config::BtConfig;
 use crate::link::InfoHash;
 use crate::state::{CacheState, ItemState, PiecePriority, ReaderState};
 
-pub use piece::{BLOCK_SIZE, DiskPiece, MemPiece, Piece};
+pub use piece::{BLOCK_SIZE, MemPiece, Piece};
 pub use ranges::{PieceRange, in_ranges, is_id_in_file_be, is_id_in_file_be_capped, merge_ranges};
 pub use reader::{SyncTorrReader, TorrReader};
 pub use stream_buffer::BufferedStreamReader;
@@ -45,9 +43,6 @@ pub struct Cache {
     piece_count: usize,
     total_length: u64,
 
-    use_disk: bool,
-    torrents_save_path: PathBuf,
-    remove_cache_on_drop: bool,
     reader_read_ahead: AtomicI32,
     connections_limit: AtomicUsize,
 
@@ -86,16 +81,7 @@ impl Cache {
             config.cache_size
         };
 
-        let dir = if config.use_disk {
-            let d = config.torrents_save_path.join(hash.to_hex());
-            let _ = fs::create_dir_all(&d);
-            Some(d)
-        } else {
-            None
-        };
-
         let mut pieces = Vec::with_capacity(piece_count);
-        let mut initial_live_filled = 0i64;
         for id in 0..piece_count {
             let p_len = if id + 1 == piece_count {
                 let rem = total_length % piece_length;
@@ -108,26 +94,17 @@ impl Cache {
                 piece_length as usize
             };
 
-            let piece = if let Some(ref d) = dir {
-                Piece::new_disk(id, p_len, d.join(id.to_string()))
-            } else {
-                Piece::new_mem(id, p_len)
-            };
-            initial_live_filled += piece.size();
-            pieces.push(Arc::new(piece));
+            pieces.push(Arc::new(Piece::new_mem(id, p_len)));
         }
 
         let cache = Arc::new(Self {
             hash,
             capacity: AtomicI64::new(capacity),
             filled: AtomicI64::new(0),
-            live_filled: AtomicI64::new(initial_live_filled),
+            live_filled: AtomicI64::new(0),
             piece_length,
             piece_count,
             total_length,
-            use_disk: config.use_disk,
-            torrents_save_path: config.torrents_save_path.clone(),
-            remove_cache_on_drop: config.remove_cache_on_drop,
             reader_read_ahead: AtomicI32::new(config.reader_read_ahead.clamp(5, 100)),
             connections_limit: AtomicUsize::new(config.connections_limit.max(1)),
             pieces: RwLock::new(Some(Arc::new(pieces))),
@@ -814,26 +791,16 @@ impl Cache {
         }
     }
 
-    /// Closes this cache, removes on-disk cache if `remove_cache_on_drop`, and wakes all readers.
+    /// Closes this cache and wakes all readers.
     pub fn close(&self) {
         if self.is_closed.swap(true, Ordering::AcqRel) {
             return;
         }
         self.close_notify.notify_waiters();
 
-        let pieces = self.pieces.write().take();
-        if let Some(pieces) = pieces {
+        if let Some(pieces) = self.pieces.write().take() {
             for p in pieces.iter() {
                 p.notify_waiters();
-            }
-            if self.remove_cache_on_drop && self.use_disk {
-                let dir = self.torrents_save_path.join(self.hash.to_hex());
-                for p in pieces.iter() {
-                    if let Some(path) = p.disk_path() {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-                let _ = fs::remove_dir(&dir);
             }
         }
 
@@ -924,7 +891,6 @@ mod tests {
     fn get_rem_pieces_evicts_downloading_pieces_last() {
         let cfg = BtConfig {
             cache_size: 64 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let cache = Cache::new(InfoHash([1u8; 20]), 16_384, 6 * 16_384, &cfg);
@@ -949,7 +915,6 @@ mod tests {
     fn partial_piece_ram_accounting() {
         let cfg = BtConfig {
             cache_size: 96 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let piece_len: u64 = 1 << 20; // 1 MiB x 128 = 128 MiB (> 96 MiB)
@@ -974,34 +939,10 @@ mod tests {
         );
     }
 
-    /// Port of Go `piece_backend_test.go::TestPieceKeepsItsBackendWhenUseDiskChanges`.
-    #[test]
-    fn piece_keeps_its_backend_when_use_disk_changes() {
-        let mut cfg = BtConfig {
-            cache_size: 4 << 20,
-            use_disk: false,
-            ..Default::default()
-        };
-        let cache = Cache::new(InfoHash([3u8; 20]), 1 << 20, 1 << 20, &cfg);
-        let piece = cache.get_piece(0).unwrap();
-        assert!(piece.is_mem());
-
-        // Mutating config after piece creation does not change the piece's backend.
-        cfg.use_disk = true;
-        let data = vec![0x42u8; 16 << 10];
-        piece.write_at(&data, 0).unwrap();
-        let mut got = vec![0u8; data.len()];
-        piece.read_at(&mut got, 0).unwrap();
-        assert_eq!(got, data);
-    }
-
-    /// Port of Go `race_test.go::TestStorageCachesConcurrentOpenClose` and
-    /// `TestCachePiecesConcurrentStateClose`.
     #[test]
     fn storage_and_cache_concurrent_open_state_close() {
         let cfg = BtConfig {
             cache_size: 1 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let stor = Arc::new(CacheStorage::new());
@@ -1076,7 +1017,6 @@ mod tests {
     async fn reader_read_stops_when_context_canceled() {
         let cfg = BtConfig {
             cache_size: 1 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let cache = Cache::new(InfoHash([9u8; 20]), 16_384, 65_536, &cfg);
@@ -1109,7 +1049,6 @@ mod tests {
     fn fast_path_complete_piece_range_does_not_create_reader() {
         let cfg = BtConfig {
             cache_size: 1 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let cache = Cache::new(InfoHash([7u8; 20]), 16_384, 32_768, &cfg);
@@ -1132,7 +1071,6 @@ mod tests {
     fn get_rem_pieces_concurrent_completion_never_panics() {
         let cfg = BtConfig {
             cache_size: 4 << 20,
-            use_disk: false,
             ..Default::default()
         };
         let cache = Cache::new(InfoHash([8u8; 20]), 16_384, 64 * 16_384, &cfg);

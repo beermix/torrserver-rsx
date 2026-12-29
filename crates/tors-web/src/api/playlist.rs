@@ -295,19 +295,6 @@ pub fn build_m3u_list(
         let fn_name = base_name(&f.path);
         m3u.push_str(&format!("#EXTINF:0,{fn_name}\n"));
 
-        let namesakes = find_file_namesakes(files, f);
-        if !namesakes.is_empty() {
-            m3u.push_str("#EXTVLCOPT:input-slave=");
-            for ns in namesakes {
-                let sname = utf8_percent_encode(base_name(&ns.path), NON_ALPHANUMERIC);
-                m3u.push_str(&format!(
-                    "{host}/stream/{sname}?link={}&index={}&play#",
-                    tor.hash, ns.id
-                ));
-            }
-            m3u.push('\n');
-        }
-
         let enc_name = utf8_percent_encode(fn_name, NON_ALPHANUMERIC);
         m3u.push_str(&format!(
             "{host}/stream/{enc_name}?link={}&index={}&play\n",

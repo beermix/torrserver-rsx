@@ -240,7 +240,6 @@ fn test_bt_config(cache_size: i64, preload_cache: i32) -> BtConfig {
         disable_dht: true,
         disable_utp: true,
         disable_pex: true,
-        enable_lpd: false,
         ..Default::default()
     }
 }

@@ -1,17 +1,13 @@
-//! WAF, SSL cert generation/management, `splitTLS`, and HTTPS redirect tests.
+//! SSL cert generation/management, `splitTLS`, and HTTPS redirect tests.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tower::ServiceExt as _;
 
 use tors_web::sslcerts::{
     self, ensure_cert, generate_self_signed_cert, generate_self_signed_cert_with_validity, inspect,
@@ -21,11 +17,6 @@ use tors_web::sslcerts::{
 use tors_web::tls_server::{
     build_https_redirect_target, build_rustls_config, is_media_path, run_split_tls_listener,
     TlsErrorThrottle,
-};
-use tors_web::waf::{
-    blocked_by_headers, blocked_referers_from_config, host_from_header, host_matches_blocked,
-    is_blocked_referer, normalize_referer_rule, parse_client_ip, parse_line, scan_buf,
-    scan_referer_buf_validated, ListsUpdate, WafStore, DEFAULT_BLOCKED_REFERERS,
 };
 use tors_web::{build_router, AppState, InMemoryBackend, ServerConfig, VERSION};
 
@@ -43,182 +34,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-// --- WAF Tests ---
-
-#[test]
-fn test_waf_parse_line() {
-    let cases: &[(&str, bool, bool, &str, &str, &str)] = &[
-        ("", false, false, "", "", ""),
-        ("# comment", false, false, "", "", ""),
-        ("127.0.0.1", true, false, "127.0.0.1", "127.0.0.1", ""),
-        ("127.0.0.0-127.0.0.255", true, false, "127.0.0.0", "127.0.0.255", ""),
-        ("local:127.0.0.1", true, false, "127.0.0.1", "127.0.0.1", "local"),
-        ("local:127.0.0.0-127.0.0.255", true, false, "127.0.0.0", "127.0.0.255", "local"),
-        ("10.0.0.0/8", true, false, "10.0.0.0", "10.255.255.255", ""),
-        ("lan:10.0.0.0/8", true, false, "10.0.0.0", "10.255.255.255", "lan"),
-        ("2001:db8::1", true, false, "2001:db8::1", "2001:db8::1", ""),
-        ("local:2001:db8::1", true, false, "2001:db8::1", "2001:db8::1", "local"),
-        ("2001:db8::1-2001:db8::ff", true, false, "2001:db8::1", "2001:db8::ff", ""),
-        ("2001:db8::/32", true, false, "2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", ""),
-        ("not-an-ip", false, true, "", "", ""),
-        ("bad:not-an-ip", false, true, "", "", ""),
-    ];
-
-    for &(line, want_ok, want_err, wf, wl, wd) in cases {
-        let res = parse_line(line);
-        if want_err {
-            assert!(res.is_err(), "expected err for {line:?}");
-            continue;
-        }
-        let opt = res.unwrap();
-        assert_eq!(opt.is_some(), want_ok, "line={line:?}");
-        if let Some(r) = opt {
-            assert_eq!(r.first.to_string(), wf, "first mismatch for {line:?}");
-            assert_eq!(r.last.to_string(), wl, "last mismatch for {line:?}");
-            assert_eq!(r.description, wd, "desc mismatch for {line:?}");
-        }
-    }
-}
-
-#[test]
-fn test_waf_scan_buf_and_client_ip() {
-    let (list, warns) = scan_buf("# comment\n127.0.0.1\nbad-line\n10.0.0.1\n");
-    assert_eq!(list.num_ranges(), 2);
-    assert_eq!(warns.len(), 1);
-    assert!(list.lookup("127.0.0.1".parse().unwrap()).is_some());
-    assert!(list.lookup("10.0.0.1".parse().unwrap()).is_some());
-
-    assert_eq!(parse_client_ip("[2001:db8::1]:12345").unwrap().to_string(), "2001:db8::1");
-    assert_eq!(parse_client_ip("[2001:db8::2]").unwrap().to_string(), "2001:db8::2");
-    assert_eq!(parse_client_ip("[fe80::1%eth0]:12345").unwrap().to_string(), "fe80::1");
-}
-
-#[test]
-fn test_waf_referer_idn_and_ipv6() {
-    let blocked = vec!["bylampa.online".to_string(), "example.com".to_string()];
-    assert!(host_matches_blocked("bylampa.online", &blocked));
-    assert!(host_matches_blocked("zerkalo.bylampa.online", &blocked));
-    assert!(!host_matches_blocked("notbylampa.online", &blocked));
-    assert!(!host_matches_blocked("bylampa.online.evil.com", &blocked));
-
-    assert_eq!(
-        is_blocked_referer("https://zerkalo.bylampa.online/player", "", &blocked).as_deref(),
-        Some("zerkalo.bylampa.online")
-    );
-    assert!(is_blocked_referer("", "https://bylampa.online", &blocked).is_some());
-    assert!(is_blocked_referer("", "", &blocked).is_none());
-
-    // IDN punycode
-    let idn_blocked = blocked_referers_from_config("пример.рф\n");
-    assert!(is_blocked_referer("http://xn--e1afmkfd.xn--p1ai/", "", &idn_blocked).is_some());
-    assert!(is_blocked_referer("", "http://пример.рф", &idn_blocked).is_some());
-
-    // IPv6 normalization
-    let v6_blocked = blocked_referers_from_config("2001:0db8::0001\n");
-    assert!(is_blocked_referer("http://[2001:db8::1]/", "", &v6_blocked).is_some());
-    assert!(is_blocked_referer("", "http://[2001:DB8:0:0:0:0:0:1]:8090", &v6_blocked).is_some());
-
-    assert_eq!(host_from_header("https://Example.COM.:443/path"), "example.com");
-
-    for (inp, want) in [
-        ("Example.COM.", Some("example.com")),
-        ("example.com:443", Some("example.com")),
-        ("https://Example.COM/", Some("example.com")),
-        ("http://example.com:8080", Some("example.com")),
-        ("127.0.0.1", Some("127.0.0.1")),
-        ("[2001:db8::1]:443", Some("2001:db8::1")),
-        ("https://example.com/path", None),
-        ("ftp://example.com", None),
-        ("*.example.com", None),
-        ("example.com/path", None),
-        ("-bad.example", None),
-        ("bad_.example", None),
-    ] {
-        assert_eq!(normalize_referer_rule(inp).as_deref(), want, "input={inp:?}");
-    }
-
-    let (hosts, warns) = scan_referer_buf_validated("example.com\n*.bad.example\nhttps://good.example/\n");
-    assert_eq!(hosts, vec!["example.com", "good.example"]);
-    assert_eq!(warns.len(), 1);
-    assert_eq!(warns[0].line, 2);
-}
-
-#[tokio::test]
-async fn test_waf_middleware_enforcement_and_lampa_origin() {
-    let dir = TempDir::new("waf_mw");
-    let cfg = ServerConfig {
-        path: dir.0.clone(),
-        ..Default::default()
-    };
-    let backend = Arc::new(InMemoryBackend::new(&dir.0));
-    let state = AppState::new(cfg, backend);
-    state
-        .waf
-        .update(ListsUpdate {
-            whitelist: "127.0.0.1".into(),
-            blacklist: String::new(),
-            referers: String::new(),
-        })
-        .unwrap();
-    let app = build_router(state.clone());
-
-    // Whitelisted IP still blocked by built-in referer
-    let r = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/echo")
-                .header("x-test-remote-addr", "127.0.0.1:9999")
-                .header("referer", format!("https://{}/embed", DEFAULT_BLOCKED_REFERERS[0]))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    let body = r.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body[..], b"Banned");
-
-    // X-Lampa-Origin cannot be bypassed with spoofed referer
-    let mut hdrs = axum::http::HeaderMap::new();
-    hdrs.insert("referer", "http://127.0.0.1/".parse().unwrap());
-    hdrs.insert("x-lampa-origin", "http://lampa.click/".parse().unwrap());
-    assert!(blocked_by_headers(&hdrs, &["lampa.click".to_string()]).is_some());
-
-    // Hot reload blacklist overrides whitelist
-    state
-        .waf
-        .update(ListsUpdate {
-            whitelist: "127.0.0.1".into(),
-            blacklist: "127.0.0.1".into(),
-            referers: String::new(),
-        })
-        .unwrap();
-    let r = app
-        .oneshot(
-            Request::builder()
-                .uri("/echo")
-                .header("x-test-remote-addr", "127.0.0.1:9999")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
-}
-
-#[test]
-fn test_waf_malformed_settings_json_fails_soft() {
-    let dir = TempDir::new("waf_bad");
-    std::fs::write(dir.0.join("settings.json"), r#"{"waf":"#).unwrap();
-    let store = WafStore::new(dir.0.clone());
-    let snap = store.snapshot();
-    assert_eq!(snap.referers.len(), DEFAULT_BLOCKED_REFERERS.len());
-    assert_eq!(snap.warnings.len(), 1);
-    assert_eq!(snap.warnings[0].list, "storage");
-    assert_eq!(snap.warnings[0].code, "read_failed");
 }
 
 // --- SSL Certs Tests ---
@@ -415,7 +230,7 @@ async fn test_split_tls_serves_https_and_redirects_plain_http() {
         "resp={plain_resp}"
     );
 
-    // 2. TLS connection -> 200 MatriX.153-rs
+    // 2. TLS connection -> 200 TorrServer rsx 1.4
     #[derive(Debug)]
     struct NoVerify;
     impl rustls::client::danger::ServerCertVerifier for NoVerify {

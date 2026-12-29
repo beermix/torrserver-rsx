@@ -326,8 +326,6 @@ async fn loopback_magnet_tracker_proxy_eviction_and_sha256() {
         retrackers_mode: 0, // only use magnet's tracker
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
-        responsive_mode: true,
         proxy: Some(proxy_cfg),
         ..Default::default()
     };
@@ -547,19 +545,15 @@ impl DiscResolver for MockDiscResolver {
 }
 
 #[tokio::test]
-async fn server_lifecycle_disc_resolver_and_disk_cache() {
+async fn server_lifecycle_disc_resolver_and_ram_cache() {
     let tmp_dir = std::env::temp_dir().join(format!("tors_bt_test_{}", rand::random::<u64>()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     let cfg = BtConfig {
         cache_size: 2 << 20,
-        use_disk: true,
-        torrents_save_path: tmp_dir.clone(),
-        remove_cache_on_drop: true,
         retrackers_mode: 0,
         disable_dht: true,
         disable_utp: true,
-        enable_lpd: false,
         enable_virtual_discs: true,
         ..Default::default()
     };
@@ -581,9 +575,6 @@ async fn server_lifecycle_disc_resolver_and_disk_cache() {
     cache.mark_piece_complete(0);
     cache.write_block(1, 0, &payload[16_384..]).unwrap();
     cache.mark_piece_complete(1);
-
-    let piece0_path = tmp_dir.join(ih.to_hex()).join("0");
-    assert!(piece0_path.exists(), "disk piece file should exist");
 
     // status() is 0ms and returns raw file stats when resolver cache misses
     let st_fast = torr.status();
@@ -617,7 +608,6 @@ async fn server_lifecycle_disc_resolver_and_disk_cache() {
     assert_eq!(server.list_torrents().len(), 1);
 
     assert!(server.rem_torrent(&ih.to_hex()));
-    assert!(!piece0_path.exists(), "disk piece file should be cleaned on remove");
     assert!(server.list_torrents().is_empty());
 
     server.disconnect();

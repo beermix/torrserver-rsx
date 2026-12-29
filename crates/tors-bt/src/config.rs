@@ -15,10 +15,10 @@ use url::Url;
 use crate::link::{InfoHash, TorrentSpec};
 use crate::state::TorrentFileStat;
 
-/// Default half-open connections per torrent (matches Go TorrServer `ho=50` for CGNAT/TPROXY safety).
-pub const DEFAULT_HALF_OPEN_CONNS_PER_TORRENT: usize = 50;
+/// Default half-open connections per torrent (TCP-first; outbound uTP is separately capped by `utp_dial_sem`).
+pub const DEFAULT_HALF_OPEN_CONNS_PER_TORRENT: usize = 80;
 /// Default global half-open connections limit.
-pub const DEFAULT_TOTAL_HALF_OPEN_CONNS: usize = 200;
+pub const DEFAULT_TOTAL_HALF_OPEN_CONNS: usize = 300;
 
 /// Proxy routing mode (`--proxymode tracker|peers|full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -144,11 +144,6 @@ pub struct BtConfig {
     pub reader_read_ahead: i32,
     pub preload_cache: i32,
 
-    // Disk cache
-    pub use_disk: bool,
-    pub torrents_save_path: PathBuf,
-    pub remove_cache_on_drop: bool,
-
     // Torrent & trackers
     pub force_encrypt: bool,
     /// 0 = don't add, 1 = add retrackers (default), 2 = remove trackers, 3 = replace trackers
@@ -178,12 +173,7 @@ pub struct BtConfig {
     pub pub_ipv4: Option<String>,
     pub pub_ipv6: Option<String>,
 
-    // LPD
-    pub enable_lpd: bool,
-    pub lpd_ipv6: bool,
-
     // Reader
-    pub responsive_mode: bool,
     /// Automatically prefetch the head/tail of the next playlist file near EOF.
     pub preload_next_file: bool,
 
@@ -206,9 +196,6 @@ impl Default for BtConfig {
             cache_size: 64 * 1024 * 1024,
             reader_read_ahead: 95,
             preload_cache: 50,
-            use_disk: false,
-            torrents_save_path: PathBuf::new(),
-            remove_cache_on_drop: false,
             force_encrypt: false,
             retrackers_mode: 1,
             trackers_list_url: String::new(),
@@ -231,9 +218,6 @@ impl Default for BtConfig {
             tor_addr: None,
             pub_ipv4: None,
             pub_ipv6: None,
-            enable_lpd: true,
-            lpd_ipv6: false,
-            responsive_mode: true,
             preload_next_file: true,
             proxy: None,
             data_path: PathBuf::from("."),
@@ -266,9 +250,6 @@ impl BtConfig {
         }
         self.reader_read_ahead = self.reader_read_ahead.clamp(5, 100);
         self.preload_cache = self.preload_cache.clamp(0, 100);
-        if self.torrents_save_path.as_os_str().is_empty() {
-            self.use_disk = false;
-        }
     }
 
     /// Builds a `BtConfig` directly from `tors_settings::{BtSets, ExecArgs}` and `data_path`.
@@ -283,9 +264,6 @@ impl BtConfig {
             cache_size: sets.cache_size,
             reader_read_ahead: sets.reader_read_ahead,
             preload_cache: sets.preload_cache,
-            use_disk: sets.use_disk,
-            torrents_save_path: PathBuf::from(&sets.torrents_save_path),
-            remove_cache_on_drop: sets.remove_cache_on_drop,
             force_encrypt: sets.force_encrypt,
             retrackers_mode: sets.retrackers_mode,
             trackers_list_url: sets.trackers_list_url.clone(),
@@ -320,9 +298,6 @@ impl BtConfig {
             } else {
                 Some(args.pub_ipv6.clone())
             },
-            enable_lpd: sets.enable_lpd,
-            lpd_ipv6: sets.lpd_ipv6,
-            responsive_mode: sets.responsive_mode,
             preload_next_file: true,
             proxy,
             data_path: data_path.to_path_buf(),

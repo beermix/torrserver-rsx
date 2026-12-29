@@ -1,6 +1,4 @@
-//! Axum HTTP/HTTPS server, TLS split/auto-cert, Auth, WAF, CORS, embedded WebUI, API routes.
-//!
-//! Full 1:1 Rust port of TorrServer MatriX.153 `server/web/**`.
+//! Axum HTTP/HTTPS server, TLS split/auto-cert, Auth, CORS, embedded WebUI, API routes.
 
 pub mod api;
 pub mod auth;
@@ -12,7 +10,6 @@ pub mod range;
 pub mod real_backend;
 pub mod sslcerts;
 pub mod tls_server;
-pub mod waf;
 pub mod webui;
 
 use std::path::PathBuf;
@@ -23,7 +20,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
@@ -31,14 +28,13 @@ use tokio::sync::watch;
 
 pub use backend::{
     BtSetsDto, CacheStateDto, InMemoryBackend, ItemStateDto, OpenedStream, ReaderStateDto,
-    SubTrackDto, TmdbConfigDto, TorrentFileStatDto, TorrentSearchResultDto, TorrentStatusDto,
-    TorznabConfigDto, ViewedEntryDto, WebBackend,
+    TmdbConfigDto, TorrentFileStatDto, TorrentStatusDto, ViewedEntryDto, WebBackend,
 };
 pub use link::{parse_link, resolve_file_index, unescape_query, TorrentLinkSpec};
 pub use real_backend::{run_real_server, RealBackend, RealDiscResolver};
 
-/// Exact TorrServer Rust port version returned by `GET /echo`.
-pub const VERSION: &str = concat!("MatriX.153-rs-", env!("CARGO_PKG_VERSION"));
+/// Exact TorrServer rsx version returned by `GET /echo` and CLI `--version`.
+pub const VERSION: &str = "TorrServer rsx 1.4";
 
 /// Configuration for starting the HTTP/HTTPS web server.
 #[derive(Debug, Clone)]
@@ -67,12 +63,8 @@ pub struct ServerConfig {
     pub http_auth: bool,
     /// Read-only DB mode (`-r/--rdb`).
     pub read_only: bool,
-    /// Allow `/search` and `/torznab/search` without auth (`-s/--searchwa`).
-    pub search_wa: bool,
     /// Maximum allowed file size in bytes (0 = unlimited, `-m/--maxsize`).
     pub max_size: u64,
-    /// Enable WebDAV endpoint at `/webdav/*` (`--webdav`).
-    pub webdav: bool,
     /// Optional proxy URL (`--proxyurl`).
     pub proxy_url: Option<String>,
     /// Proxy mode (`--proxymode`: tracker|peers|full).
@@ -96,9 +88,7 @@ impl Default for ServerConfig {
             http_media: false,
             http_auth: false,
             read_only: false,
-            search_wa: false,
             max_size: 0,
-            webdav: false,
             proxy_url: None,
             proxy_mode: "tracker".to_string(),
             internal_port: Arc::new(RwLock::new(None)),
@@ -110,10 +100,8 @@ impl Default for ServerConfig {
 pub struct AppState {
     pub config: ServerConfig,
     pub backend: Arc<dyn WebBackend>,
-    pub waf: Arc<waf::WafStore>,
     pub auth_accounts: Option<auth::BasicAuthAccounts>,
     pub ssl_mu: parking_lot::Mutex<()>,
-    pub msx_param: RwLock<String>,
     shutdown_tx: RwLock<Option<watch::Sender<bool>>>,
 }
 
@@ -124,16 +112,11 @@ impl AppState {
         } else {
             None
         };
-        let waf = Arc::new(waf::WafStore::new(config.path.clone()));
         Arc::new(Self {
             config,
             backend,
-            waf,
             auth_accounts,
             ssl_mu: parking_lot::Mutex::new(()),
-            msx_param: RwLock::new(
-                "menu:request:interaction:{SERVER}@{PREFIX}tsmsx.yourok.ru/start.html".to_string(),
-            ),
             shutdown_tx: RwLock::new(None),
         })
     }
@@ -174,13 +157,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let auth_layer = middleware::from_fn_with_state(state.clone(), auth::require_auth_middleware);
 
     // Routes always requiring Basic Auth when `--httpauth` is enabled.
-    let mut authorized = Router::new()
+    let authorized = Router::new()
         .route("/shutdown", get(api::core::shutdown))
         .route("/shutdown/{*reason}", get(api::core::shutdown))
         .route("/settings", post(api::core::settings))
-        .route("/waf", get(api::core::get_waf).post(api::core::update_waf))
         .route("/mediabase", get(api::core::media_base))
-        .route("/torznab/test", post(api::search::torznab_test))
         .route("/torrents", post(api::torrents::torrents))
         .route("/torrent/upload", post(api::torrents::torrent_upload))
         .route("/cache", post(api::torrents::cache))
@@ -195,10 +176,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api::core::get_storage_settings).post(api::core::update_storage_settings),
         )
         .route("/tmdb/settings", get(api::core::tmdb_settings))
-        .route(
-            "/gst/settings",
-            get(api::core::get_gst_settings).post(api::core::update_gst_settings),
-        )
         .route("/ffp/status", get(api::core::ffprobe_status))
         .route("/ffp/{hash}/{id}", get(api::core::ffp))
         .route("/ssl/status", get(api::ssl::ssl_status))
@@ -208,36 +185,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ssl/selfsigned", post(api::ssl::ssl_use_self_signed))
         .route("/ssl/regenerate", post(api::ssl::ssl_regenerate))
         .route("/stat", get(api::pages::stat_page))
-        .route("/magnets", get(api::pages::magnets_page))
-        .route("/msx/", get(api::pages::msx_root))
-        .route(
-            "/msx/start.json",
-            get(api::pages::msx_start_get).post(api::pages::msx_start_post),
-        )
-        .route(
-            "/msx/trn",
-            get(api::pages::msx_trn_get).post(api::pages::msx_trn_post),
-        )
-        .route("/files", get(api::pages::files_get))
-        .route("/mcp", post(api::pages::mcp_handler));
+        .route("/mcp", post(api::pages::mcp_handler))
+        .layer(auth_layer.clone());
 
-    if state.config.webdav {
-        authorized = authorized
-            .route("/webdav", any(api::pages::webdav_handler))
-            .route("/webdav/{*path}", any(api::pages::webdav_handler));
-    }
-
-    if !state.config.search_wa {
-        authorized = authorized
-            .route("/search", get(api::search::rutor_search))
-            .route("/search/{*query}", get(api::search::rutor_search))
-            .route("/torznab/search", get(api::search::torznab_search))
-            .route("/torznab/search/{*query}", get(api::search::torznab_search));
-    }
-
-    let authorized = authorized.layer(auth_layer.clone());
-
-    let mut public = Router::new()
+    let public = Router::new()
         .route("/echo", get(api::core::echo))
         .route(
             "/stream",
@@ -251,32 +202,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/play/{hash}/{id}",
             get(api::stream::play).head(api::stream::play),
         )
-        .route("/subs/{hash}/{id}", get(api::stream::subs_tracks))
         .route("/playlist", get(api::playlist::playlist))
         .route("/playlist/{*fname}", get(api::playlist::playlist))
-        .route("/swagger/{*any}", get(api::pages::swagger))
         .route("/site.webmanifest", get(serve_manifest));
-
-    if state.config.search_wa {
-        public = public
-            .route("/search", get(api::search::rutor_search))
-            .route("/search/{*query}", get(api::search::rutor_search))
-            .route("/torznab/search", get(api::search::torznab_search))
-            .route("/torznab/search/{*query}", get(api::search::torznab_search));
-    }
 
     Router::new()
         .merge(public)
         .merge(authorized)
         .fallback(webui_fallback)
-        // Middlewares run outermost first: CORS -> WAF -> Auth populate.
+        // Middlewares run outermost first: CORS -> Auth populate.
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::populate_auth_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            waf::waf_middleware,
         ))
         .layer(middleware::from_fn(cors::cors_middleware))
         .with_state(state)

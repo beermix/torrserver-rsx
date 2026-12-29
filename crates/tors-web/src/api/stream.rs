@@ -1,10 +1,10 @@
-//! `GET/HEAD /stream`, `/stream/{*fname}`, `/play/{hash}/{id}`, and `GET /subs/{hash}/{id}`.
+//! `GET/HEAD /stream`, `/stream/{*fname}`, and `/play/{hash}/{id}`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +24,6 @@ use crate::AppState;
 const TORRENT_IN_DB: i32 = 5;
 const GOT_INFO_TIMEOUT: Duration = Duration::from_secs(60);
 const DISC_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_SUB_SIZE: usize = 16 * 1024 * 1024;
 
 /// `GET/HEAD /stream` and `/stream/{*fname}`
 pub async fn stream(
@@ -344,130 +343,4 @@ async fn stream_file(
         opened.on_drop,
     )
     .await
-}
-
-/// `GET /subs/{hash}/{id}`
-pub async fn subs_tracks(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-    Path((hash, index_str)): Path<(String, String)>,
-    auth: Option<Extension<AuthContext>>,
-) -> Response {
-    if hash.is_empty() || index_str.is_empty() {
-        return ApiError::not_found("no infohash or file index in link").into_response();
-    }
-    let not_auth = is_not_auth(auth.as_ref().map(|Extension(a)| a));
-
-    let spec = match parse_link(&hash) {
-        Ok(s) => s,
-        Err(e) => return ApiError::internal(e).into_response(),
-    };
-
-    let existing = state.backend.get_torrent(&spec.info_hash);
-    if existing.is_none() && not_auth {
-        return unauthorized_response();
-    }
-    let Some(mut tor) = existing else {
-        return ApiError::not_found("torrent not found").into_response();
-    };
-
-    if tor.stat == TORRENT_IN_DB {
-        match state
-            .backend
-            .add_torrent(
-                spec.clone(),
-                tor.title.clone(),
-                tor.poster.clone(),
-                tor.data.clone(),
-                tor.category.clone(),
-                false,
-            )
-            .await
-        {
-            Ok(nt) => tor = nt,
-            Err(e) => return ApiError::internal(e.to_string()).into_response(),
-        }
-    }
-
-    if !state.backend.wait_got_info(&tor.hash, GOT_INFO_TIMEOUT).await {
-        return ApiError::internal("torrent connection timeout").into_response();
-    }
-
-    let tor = state
-        .backend
-        .get_torrent_wait(&tor.hash, DISC_WAIT_TIMEOUT)
-        .await
-        .unwrap_or(tor);
-    let files = tor.file_stats.as_deref().unwrap_or(&[]);
-    let video_id = resolve_file_index(files, tor.raw_file_count, &index_str);
-    if video_id == -1 {
-        return ApiError::bad_request("file \"index\" is wrong").into_response();
-    }
-
-    if !files.iter().any(|f| f.id == video_id) {
-        return ApiError::not_found("video file not found").into_response();
-    }
-
-    // Use `fs.length` from virtual/raw `file_stats`.
-    let tracks = state.backend.list_subtitles(&tor.hash, video_id, files);
-    let params = parse_query_params(uri.query());
-
-    // Mode 1: list tracks.
-    let Some(track_str) = params.get("track").filter(|s| !s.is_empty()) else {
-        return (StatusCode::OK, Json(tracks)).into_response();
-    };
-
-    // Mode 2: fetch one subtitle track.
-    let Ok(track_id) = track_str.parse::<i32>() else {
-        return ApiError::bad_request("\"track\" is wrong").into_response();
-    };
-    let Some(track) = tracks.iter().find(|t| t.file_index == track_id) else {
-        return ApiError::not_found("subtitle track not found").into_response();
-    };
-
-    let format = params
-        .get("format")
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "vtt".to_string());
-    if format != "vtt" && format != "original" {
-        return ApiError::bad_request("\"format\" must be \"vtt\" or \"original\"").into_response();
-    }
-    let encoding = params
-        .get("encoding")
-        .map(String::as_str)
-        .unwrap_or("utf8");
-    if let Err(e) = state.backend.convert_subtitle(&[], &track.format, &format, encoding) {
-        return ApiError::bad_request(e.to_string()).into_response();
-    }
-
-    let cancel = CancellationToken::new();
-    let raw = match tokio::time::timeout(
-        Duration::from_secs(60),
-        state.backend.read_file(&tor.hash, track.file_index, MAX_SUB_SIZE, cancel),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return ApiError::internal(e.to_string()).into_response(),
-        Err(_) => return ApiError::gateway_timeout("subtitle read timeout").into_response(),
-    };
-
-    let (out, charset) = match state
-        .backend
-        .convert_subtitle(&raw, &track.format, &format, encoding)
-    {
-        Ok(res) => res,
-        Err(e) => return ApiError::unprocessable(e.to_string()).into_response(),
-    };
-
-    let mime = if format == "original" {
-        "text/plain"
-    } else {
-        "text/vtt"
-    };
-    let mut resp = (StatusCode::OK, out).into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("{mime}; charset={charset}")) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    resp
 }

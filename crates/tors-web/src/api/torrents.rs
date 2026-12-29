@@ -94,9 +94,6 @@ async fn add_torrent(state: Arc<AppState>, mut req: TorrReq) -> Result<Response,
         .await
         .map_err(|e| ApiError::internal(format!("error adding torrent: {e}")))?;
 
-    if state.backend.get_settings().enable_dlna {
-        state.backend.restart_services();
-    }
     Ok((StatusCode::OK, Json(st)).into_response())
 }
 
@@ -129,9 +126,6 @@ fn rem_torrent(state: Arc<AppState>, req: TorrReq) -> Result<Response, ApiError>
         return Err(ApiError::bad_request("hash is empty"));
     }
     state.backend.rem_torrent(&req.hash);
-    if state.backend.get_settings().enable_dlna {
-        state.backend.restart_services();
-    }
     Ok(StatusCode::OK.into_response())
 }
 
@@ -152,9 +146,6 @@ fn drop_torrent(state: Arc<AppState>, req: TorrReq) -> Result<Response, ApiError
 fn wipe_torrents(state: Arc<AppState>) -> Result<Response, ApiError> {
     for t in state.backend.list_torrents() {
         state.backend.rem_torrent(&t.hash);
-    }
-    if state.backend.get_settings().enable_dlna {
-        state.backend.restart_services();
     }
     Ok(StatusCode::OK.into_response())
 }

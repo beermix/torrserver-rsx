@@ -1,8 +1,6 @@
-//! TorrServer MatriX.153-rs CLI entrypoint matching Go `server/cmd/main.go`.
+//! TorrServer rsx CLI entrypoint.
 
-mod clean_cache;
 mod dns;
-mod watch_dir;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -21,7 +19,7 @@ use tors_settings::{
 #[command(
     name = "torrserver",
     version = tors_web::VERSION,
-    about = "ToRSServer — pure-Rust analog of TorrServer MatriX.153"
+    about = "TorrServer rsx — pure-Rust torrent streaming server"
 )]
 pub struct Cli {
     /// web server port (default 8090)
@@ -31,14 +29,6 @@ pub struct Cli {
     /// web server bind addr (repeatable; default empty binds all interfaces)
     #[arg(short = 'i', long = "ip")]
     pub ips: Vec<String>,
-
-    /// Bonjour/mDNS hostname (without .local; default system hostname)
-    #[arg(long = "mdns-hostname", default_value = "")]
-    pub mdns_hostname: String,
-
-    /// network interface(s) for Bonjour/mDNS advertisements (repeatable; default auto-select)
-    #[arg(long = "mdns-interface")]
-    pub mdns_interfaces: Vec<String>,
 
     /// enables https
     #[arg(long = "ssl")]
@@ -80,14 +70,6 @@ pub struct Cli {
     #[arg(short = 'k', long = "dontkill")]
     pub dont_kill: bool,
 
-    /// open torrserver page in browser
-    #[arg(short = 'u', long = "ui")]
-    pub ui: bool,
-
-    /// autoload torrents from dir
-    #[arg(short = 't', long = "torrentsdir", default_value = "")]
-    pub torrents_dir: String,
-
     /// Torrent client address, like 127.0.0.1:1337 (default :PeersListenPort)
     #[arg(long = "torrentaddr", default_value = "")]
     pub torrent_addr: String,
@@ -100,25 +82,9 @@ pub struct Cli {
     #[arg(short = '6', long = "pubipv6", default_value = "")]
     pub pub_ipv6: String,
 
-    /// search without auth
-    #[arg(short = 's', long = "searchwa")]
-    pub search_wa: bool,
-
     /// max allowed stream size (in Bytes)
     #[arg(short = 'm', long = "maxsize", default_value = "")]
     pub max_size: String,
-
-    /// telegram bot token
-    #[arg(short = 'T', long = "tgtoken", default_value = "")]
-    pub tg_token: String,
-
-    /// fuse mount path
-    #[arg(short = 'f', long = "fusepath", default_value = "")]
-    pub fuse_path: String,
-
-    /// web dav enable
-    #[arg(long = "webdav")]
-    pub webdav: bool,
 
     /// proxy URL for BitTorrent traffic (http, socks4, socks5, socks5h)
     #[arg(long = "proxyurl", default_value = "")]
@@ -160,8 +126,6 @@ impl Cli {
         ExecArgs {
             port,
             ips: self.ips,
-            mdns_hostname: self.mdns_hostname,
-            mdns_interfaces: self.mdns_interfaces,
             ssl: self.ssl,
             ssl_port: self.ssl_port,
             ssl_cert: self.ssl_cert,
@@ -172,16 +136,10 @@ impl Cli {
             rdb: self.rdb,
             http_auth: self.http_auth,
             dont_kill: self.dont_kill,
-            ui: self.ui,
-            torrents_dir: self.torrents_dir,
             torrent_addr: self.torrent_addr,
             pub_ipv4: self.pub_ipv4,
             pub_ipv6: self.pub_ipv6,
-            search_wa: self.search_wa,
             max_size: self.max_size,
-            tg_token: self.tg_token,
-            fuse_path: self.fuse_path,
-            webdav: self.webdav,
             proxy_url: self.proxy_url,
             proxy_mode: self.proxy_mode,
             force_https: self.force_https,
@@ -222,7 +180,7 @@ async fn main() -> Result<()> {
         .unwrap_or(1);
     tracing::info!("=========== START ===========");
     tracing::info!(
-        "TorrServer {}, Rust, CPU Num: {cpu_count}",
+        "{}, Rust, CPU Num: {cpu_count}",
         tors_web::VERSION
     );
 
@@ -243,8 +201,8 @@ async fn main() -> Result<()> {
     // DNS diagnostic matching Go dnsResolve()
     dns::dns_resolve_check().await;
 
-    // Initialize SettingsStore (auto-imports config.db -> torsserver.redb once if needed)
-    let store = SettingsStore::init(&args.path, args.rdb, args.search_wa)?;
+    // Initialize SettingsStore
+    let store = SettingsStore::init(&args.path, args.rdb)?;
     store.http_auth.store(args.http_auth, Ordering::Relaxed);
     store.ssl.store(args.ssl, Ordering::Relaxed);
     *store.port.write() = args.port.clone();
@@ -319,10 +277,6 @@ async fn main() -> Result<()> {
 
     *store.args.write() = args.clone();
 
-    // Clean unused disk caches in background
-    let cache_store = store.clone();
-    tokio::task::spawn_blocking(move || clean_cache::clean_cache(&cache_store));
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Handle Ctrl+C unless --dontkill
@@ -334,15 +288,6 @@ async fn main() -> Result<()> {
             let _ = tx_sig.send(true);
         }
     });
-
-    if args.ui {
-        let url = if args.ssl {
-            format!("https://127.0.0.1:{}", args.ssl_port)
-        } else {
-            format!("http://127.0.0.1:{}", args.port)
-        };
-        tracing::info!("--ui requested: {url}");
-    }
 
     let config = tors_web::ServerConfig {
         path: PathBuf::from(&args.path),
@@ -357,9 +302,7 @@ async fn main() -> Result<()> {
         http_media: args.http_media,
         http_auth: args.http_auth,
         read_only: args.rdb,
-        search_wa: args.search_wa,
         max_size,
-        webdav: args.webdav,
         proxy_url: if args.proxy_url.is_empty() {
             None
         } else {
@@ -370,13 +313,6 @@ async fn main() -> Result<()> {
     };
 
     let backend = tors_web::RealBackend::start(config.clone(), store.clone(), args.clone()).await?;
-
-    // Watch --torrentsdir autoload hook
-    if !args.torrents_dir.is_empty() {
-        let dir = PathBuf::from(&args.torrents_dir);
-        let rx = shutdown_rx.clone();
-        tokio::spawn(watch_dir::watch_torrents_dir(dir, backend.clone(), rx));
-    }
 
     let result = tors_web::run_server_with_backend(config, backend.clone(), shutdown_rx).await;
     backend.shutdown();
@@ -390,15 +326,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_29_cli_flags() {
+    fn parses_all_cli_flags() {
         let cli = Cli::try_parse_from([
             "torrserver",
             "-p", "9090",
             "-i", "127.0.0.1",
             "-i", "::1",
-            "--mdns-hostname", "torrbox",
-            "--mdns-interface", "eth0",
-            "--mdns-interface", "wlan0",
             "--ssl",
             "--sslport", "9443",
             "--sslcert", "/tmp/cert.pem",
@@ -409,16 +342,10 @@ mod tests {
             "-r",
             "-a",
             "-k",
-            "-u",
-            "-t", "/tmp/torrents",
             "--torrentaddr", "127.0.0.1:1337",
             "-4", "1.2.3.4",
             "-6", "2001:db8::1",
-            "-s",
             "-m", "1073741824",
-            "-T", "123:abc",
-            "-f", "/mnt/torr",
-            "--webdav",
             "--proxyurl", "socks5://127.0.0.1:1080",
             "--proxymode", "peers",
             "--force-https",
@@ -429,8 +356,6 @@ mod tests {
         let mut args = cli.into_exec_args();
         assert_eq!(args.port, "9090");
         assert_eq!(args.ips, vec!["127.0.0.1", "::1"]);
-        assert_eq!(args.mdns_hostname, "torrbox");
-        assert_eq!(args.mdns_interfaces, vec!["eth0", "wlan0"]);
         assert!(args.ssl);
         assert_eq!(args.ssl_port, "9443");
         assert_eq!(args.ssl_cert, "/tmp/cert.pem");
@@ -441,16 +366,10 @@ mod tests {
         assert!(args.rdb);
         assert!(args.http_auth);
         assert!(args.dont_kill);
-        assert!(args.ui);
-        assert_eq!(args.torrents_dir, "/tmp/torrents");
         assert_eq!(args.torrent_addr, "127.0.0.1:1337");
         assert_eq!(args.pub_ipv4, "1.2.3.4");
         assert_eq!(args.pub_ipv6, "2001:db8::1");
-        assert!(args.search_wa);
         assert_eq!(args.max_size, "1073741824");
-        assert_eq!(args.tg_token, "123:abc");
-        assert_eq!(args.fuse_path, "/mnt/torr");
-        assert!(args.webdav);
         assert_eq!(args.proxy_url, "socks5://127.0.0.1:1080");
         assert_eq!(args.proxy_mode, "peers");
         assert!(args.force_https);

@@ -1,5 +1,5 @@
-//! Core API routes: `/echo`, `/shutdown`, `/settings`, `/waf`, `/mediabase`,
-//! `/storage/settings`, `/tmdb/settings`, `/gst/settings`, `/ffp/status`, `/ffp/{hash}/{id}`.
+//! Core API routes: `/echo`, `/shutdown`, `/settings`, `/mediabase`,
+//! `/storage/settings`, `/tmdb/settings`, `/ffp/status`, `/ffp/{hash}/{id}`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,10 +15,9 @@ use crate::api::playlist::media_base_url;
 use crate::backend::BtSetsDto;
 use crate::error::ApiError;
 use crate::tls_server::IsTlsConnection;
-use crate::waf::{ListsUpdate, WafSnapshot, WafWarning};
 use crate::AppState;
 
-/// `GET /echo` -> `200 text/plain` `MatriX.153-rs`
+/// `GET /echo` -> `200 text/plain` `TorrServer rsx 1.4`
 pub async fn echo() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -85,75 +84,6 @@ pub async fn settings(
         }
         _ => Err(ApiError::bad_request("action is empty")),
     }
-}
-
-// --- WAF API ---
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct WafResponse {
-    pub whitelist: String,
-    pub blacklist: String,
-    pub referers: String,
-    pub ip_enabled: bool,
-    pub referer_enabled: bool,
-    pub read_only: bool,
-    pub warnings: Vec<WafWarning>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WafUpdateReq {
-    pub whitelist: Option<String>,
-    pub blacklist: Option<String>,
-    pub referers: Option<String>,
-}
-
-fn snapshot_to_response(snap: WafSnapshot, read_only: bool) -> WafResponse {
-    WafResponse {
-        whitelist: snap.whitelist_text,
-        blacklist: snap.blacklist_text,
-        referers: snap.referers_text,
-        ip_enabled: snap.ip_enabled,
-        referer_enabled: snap.referer_enabled,
-        read_only,
-        warnings: snap.warnings,
-    }
-}
-
-/// `GET /waf`
-pub async fn get_waf(State(state): State<Arc<AppState>>) -> Json<WafResponse> {
-    Json(snapshot_to_response(
-        state.waf.snapshot(),
-        state.config.read_only,
-    ))
-}
-
-/// `POST /waf`
-pub async fn update_waf(
-    State(state): State<Arc<AppState>>,
-    body: axum::body::Bytes,
-) -> Result<Json<WafResponse>, ApiError> {
-    if state.config.read_only {
-        return Err(ApiError::forbidden("Read-only mode"));
-    }
-    let req: WafUpdateReq = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let (Some(whitelist), Some(blacklist), Some(referers)) =
-        (req.whitelist, req.blacklist, req.referers)
-    else {
-        return Err(ApiError::bad_request(
-            "whitelist, blacklist, and referers are required",
-        ));
-    };
-
-    let snap = state
-        .waf
-        .update(ListsUpdate {
-            whitelist,
-            blacklist,
-            referers,
-        })
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(snapshot_to_response(snap, state.config.read_only)))
 }
 
 // --- Media Base URL ---
@@ -248,28 +178,6 @@ pub async fn update_storage_settings(
 /// `GET /tmdb/settings`
 pub async fn tmdb_settings(State(state): State<Arc<AppState>>) -> Json<crate::backend::TmdbConfigDto> {
     Json(state.backend.get_settings().tmdb_settings)
-}
-
-// --- GStreamer Settings ---
-
-/// `GET /gst/settings`
-pub async fn get_gst_settings(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(state.backend.gst_settings_get())
-}
-
-/// `POST /gst/settings`
-pub async fn update_gst_settings(
-    State(state): State<Arc<AppState>>,
-    body: axum::body::Bytes,
-) -> Response {
-    let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    match state.backend.gst_settings_update(val) {
-        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
-        Err((code, msg)) => {
-            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (status, Json(json!({ "error": msg }))).into_response()
-        }
-    }
 }
 
 // --- FFProbe ---

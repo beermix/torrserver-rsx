@@ -2,7 +2,7 @@
 
 [English](README.md) | Русский
 
-Аналог [YouROK/TorrServer](https://github.com/YouROK/TorrServer) на чистом Rust (`MatriX.153-rs`), совместимый с LAMPA, WebUI, DLNA и WebDAV.
+Аналог [YouROK/TorrServer](https://github.com/YouROK/TorrServer) на чистом Rust (`TorrServer rsx 1.4`), совместимый с LAMPA и WebUI.
 
 ## Возможности
 

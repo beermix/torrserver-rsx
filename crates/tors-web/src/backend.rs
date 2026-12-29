@@ -1,4 +1,4 @@
-//! Decoupled backend trait and exact Go MatriX.153 wire DTOs.
+//! Decoupled backend trait and wire DTOs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,16 +26,7 @@ pub struct TmdbConfigDto {
     pub image_url_ru: String,
 }
 
-/// Exact Go `settings.TorznabConfig` JSON struct.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct TorznabConfigDto {
-    pub host: String,
-    pub key: String,
-    pub name: String,
-}
-
-/// Exact Go `settings.BTSets` JSON struct (PascalCase) including virtual disc settings.
+/// BitTorrent and server settings JSON struct (PascalCase).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct BtSetsDto {
@@ -44,9 +35,6 @@ pub struct BtSetsDto {
     #[serde(rename = "ReaderReadAHead")]
     pub reader_read_ahead: i32,
     pub preload_cache: i32,
-    pub use_disk: bool,
-    pub torrents_save_path: String,
-    pub remove_cache_on_drop: bool,
 
     // Torrent
     pub force_encrypt: bool,
@@ -76,23 +64,12 @@ pub struct BtSetsDto {
     pub connections_limit: i32,
     pub peers_listen_port: i32,
 
-    // LPD
-    #[serde(rename = "EnableLPD")]
-    pub enable_lpd: bool,
-    #[serde(rename = "LPDIPv6")]
-    pub lpd_ipv6: bool,
-
     // HTTPS
     pub ssl_port: i32,
     pub ssl_cert: String,
     pub ssl_key: String,
 
-    // Reader
-    pub responsive_mode: bool,
-
-    // FS / Storage / Viewed
-    #[serde(rename = "ShowFSActiveTorr")]
-    pub show_fs_active_torr: bool,
+    // Storage / Viewed
     #[serde(rename = "StoreSettingsInJson")]
     pub store_settings_in_json: bool,
     #[serde(rename = "StoreViewedInJson")]
@@ -100,24 +77,17 @@ pub struct BtSetsDto {
     #[serde(rename = "TrackTimecode")]
     pub track_timecode: bool,
 
-    // Virtual discs (ToRSServer / MatriX.153-rs)
+    // Virtual discs
     pub enable_virtual_discs: bool,
     pub show_raw_disc_files: bool,
 
-    // Integrations
-    #[serde(rename = "EnableDLNA")]
-    pub enable_dlna: bool,
-    pub friendly_name: String,
-    pub enable_bonjour: bool,
-    pub enable_rutor_search: bool,
-    pub enable_torznab_search: bool,
-    pub torznab_urls: Option<Vec<TorznabConfigDto>>,
+    // TMDB & M3U
     #[serde(rename = "TMDBSettings")]
     pub tmdb_settings: TmdbConfigDto,
     #[serde(rename = "MergeAllM3U")]
     pub merge_all_m3u: bool,
 
-    // Extra Go fields preserved transparently if sent by WebUI
+    // Unknown legacy fields ignored/preserved transparently
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -128,9 +98,6 @@ impl Default for BtSetsDto {
             cache_size: 64 * 1024 * 1024,
             reader_read_ahead: 95,
             preload_cache: 50,
-            use_disk: false,
-            torrents_save_path: String::new(),
-            remove_cache_on_drop: false,
             force_encrypt: false,
             retrackers_mode: 1,
             default_trackers: String::new(),
@@ -148,24 +115,14 @@ impl Default for BtSetsDto {
             upload_rate_limit: 0,
             connections_limit: 25,
             peers_listen_port: 0,
-            enable_lpd: true,
-            lpd_ipv6: false,
             ssl_port: 0,
             ssl_cert: String::new(),
             ssl_key: String::new(),
-            responsive_mode: true,
-            show_fs_active_torr: true,
             store_settings_in_json: true,
             store_viewed_in_json: false,
             track_timecode: false,
             enable_virtual_discs: true,
             show_raw_disc_files: false,
-            enable_dlna: false,
-            friendly_name: String::new(),
-            enable_bonjour: false,
-            enable_rutor_search: false,
-            enable_torznab_search: false,
-            torznab_urls: None,
             tmdb_settings: TmdbConfigDto::default(),
             merge_all_m3u: false,
             extra: HashMap::new(),
@@ -311,42 +268,6 @@ pub struct ViewedEntryDto {
     pub timecode: f64,
 }
 
-/// Search result matching Go `rutor/models.TorrentDetails`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-pub struct TorrentSearchResultDto {
-    pub title: String,
-    pub name: String,
-    pub names: Vec<String>,
-    pub categories: String,
-    pub size: String,
-    pub create_date: String,
-    pub tracker: String,
-    pub link: String,
-    pub year: i32,
-    pub peer: i32,
-    pub seed: i32,
-    pub magnet: String,
-    pub hash: String,
-    #[serde(rename = "IMDBID")]
-    pub imdb_id: String,
-    pub video_quality: i32,
-    pub audio_quality: i32,
-}
-
-/// Subtitle track entry matching Go `api.subTrackJS`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SubTrackDto {
-    pub file_index: i32,
-    pub name: String,
-    pub format: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub lang: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub label: String,
-    pub url: String,
-}
-
 /// An opened media stream returned by `WebBackend::open_stream`.
 pub struct OpenedStream {
     pub reader: Box<dyn AsyncSeekRead>,
@@ -428,53 +349,6 @@ pub trait WebBackend: Send + Sync + 'static {
     fn rem_viewed(&self, entry: ViewedEntryDto);
     fn list_viewed(&self, hash: &str) -> Vec<ViewedEntryDto>;
 
-    // --- Subtitles ---
-    fn list_subtitles(
-        &self,
-        hash: &str,
-        video_id: i32,
-        files: &[TorrentFileStatDto],
-    ) -> Vec<SubTrackDto> {
-        let _ = (hash, video_id, files);
-        Vec::new()
-    }
-
-    fn convert_subtitle(
-        &self,
-        raw: &[u8],
-        format: &str,
-        output_format: &str,
-        encoding: &str,
-    ) -> anyhow::Result<(Vec<u8>, String)> {
-        let _ = (format, output_format);
-        let charset = match encoding.to_ascii_lowercase().as_str() {
-            "" | "utf8" | "utf-8" => "utf-8",
-            "windows-1251" | "cp1251" => "windows-1251",
-            other => anyhow::bail!("unsupported encoding: {other}"),
-        };
-        Ok((raw.to_vec(), charset.to_string()))
-    }
-
-    // --- Search ---
-    fn rutor_search(&self, query: &str) -> BoxFuture<'_, Vec<TorrentSearchResultDto>> {
-        let _ = query;
-        Box::pin(async { Vec::new() })
-    }
-
-    fn torznab_search(
-        &self,
-        query: &str,
-        index: i32,
-    ) -> BoxFuture<'_, Vec<TorrentSearchResultDto>> {
-        let _ = (query, index);
-        Box::pin(async { Vec::new() })
-    }
-
-    fn torznab_test(&self, host: &str, key: &str) -> BoxFuture<'_, anyhow::Result<()>> {
-        let _ = (host, key);
-        Box::pin(async { Err(anyhow::anyhow!("torznab not configured")) })
-    }
-
     // --- FFProbe ---
     fn ffprobe_available(&self) -> bool {
         false
@@ -485,20 +359,11 @@ pub trait WebBackend: Send + Sync + 'static {
         Box::pin(async { Err(anyhow::anyhow!("ffprobe binary not found")) })
     }
 
-    // --- GStreamer ---
-    fn gst_settings_get(&self) -> serde_json::Value {
-        serde_json::json!({ "built_in": false })
-    }
-
-    fn gst_settings_update(&self, _req: serde_json::Value) -> Result<serde_json::Value, (u16, String)> {
-        Err((404, "gstreamer is not built in".to_string()))
-    }
-
     // --- Lifecycle / Stats / Hooks ---
     fn restart_services(&self) {}
     fn write_status_text(&self) -> String {
         let list = self.list_torrents();
-        format!("TorrServer {}\nTorrents: {}\n", crate::VERSION, list.len())
+        format!("{}\nTorrents: {}\n", crate::VERSION, list.len())
     }
     fn request_shutdown(&self) {}
     fn data_dir(&self) -> PathBuf;

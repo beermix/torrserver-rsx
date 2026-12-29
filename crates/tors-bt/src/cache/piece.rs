@@ -1,13 +1,8 @@
-//! RAM (`MemPiece`) and disk (`DiskPiece`) backing storage for `torrstor` cache pieces.
+//! In-memory (`MemPiece`) backing storage for `torrstor` cache pieces.
 //!
-//! Each piece keeps the backend it was created with even if `use_disk` changes later
-//! (matches Go `TestPieceKeepsItsBackendWhenUseDiskChanges`), and RAM accounting tracks
-//! full allocated buffer capacity from the first byte written (matches Go
-//! `TestPartialPieceRAMAccounting`).
+//! RAM accounting tracks full allocated buffer capacity from the first byte written.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,89 +91,6 @@ impl MemPiece {
     }
 }
 
-/// Disk-backed piece stored as `<torrents_save_path>/<hash>/<piece_id>`.
-pub struct DiskPiece {
-    piece_len: usize,
-    path: PathBuf,
-    mu: RwLock<()>,
-}
-
-impl DiskPiece {
-    pub fn new(path: PathBuf, piece_len: usize) -> (Self, i64, bool, i64) {
-        let mut size = 0i64;
-        let mut complete = false;
-        let mut accessed = 0i64;
-        if let Ok(meta) = fs::metadata(&path) {
-            size = meta.len() as i64;
-            complete = size == piece_len as i64;
-            if let Ok(modified) = meta.modified()
-                && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
-            {
-                accessed = dur.as_secs() as i64;
-            }
-        }
-        (
-            Self {
-                piece_len,
-                path,
-                mu: RwLock::new(()),
-            },
-            size,
-            complete,
-            accessed,
-        )
-    }
-
-    pub fn path(&self) -> &PathBuf {
-        &self.path
-    }
-
-    pub fn write_at(&self, data: &[u8], off: usize) -> io::Result<usize> {
-        let _guard = self.mu.write();
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
-        file.seek(SeekFrom::Start(off as u64))?;
-        let max_len = self.piece_len.saturating_sub(off);
-        let n = data.len().min(max_len);
-        file.write_all(&data[..n])?;
-        Ok(n)
-    }
-
-    pub fn read_at(&self, out: &mut [u8], off: usize) -> io::Result<usize> {
-        let _guard = self.mu.read();
-        let mut file = match OpenOptions::new().read(true).open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        file.seek(SeekFrom::Start(off as u64))?;
-        let n = file.read(out)?;
-        Ok(n)
-    }
-
-    pub fn read_full(&self) -> Option<Vec<u8>> {
-        let _guard = self.mu.read();
-        fs::read(&self.path).ok()
-    }
-
-    pub fn release(&self) {
-        let _guard = self.mu.write();
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-pub enum PieceBackend {
-    Mem(MemPiece),
-    Disk(DiskPiece),
-}
-
 /// A single cached torrent piece with partial-block tracking and reader wakeup notifications.
 pub struct Piece {
     pub id: usize,
@@ -187,8 +99,8 @@ pub struct Piece {
     complete: AtomicBool,
     accessed: AtomicI64,
     priority: AtomicI32,
-    backend: PieceBackend,
-    /// Per-16KiB block received flags so responsive readers never read unreceived zeros.
+    backend: MemPiece,
+    /// Per-16KiB block received flags.
     blocks_received: RwLock<Vec<bool>>,
     notify: Arc<Notify>,
 }
@@ -203,37 +115,14 @@ impl Piece {
             complete: AtomicBool::new(false),
             accessed: AtomicI64::new(0),
             priority: AtomicI32::new(PiecePriority::None.as_i32()),
-            backend: PieceBackend::Mem(MemPiece::new(piece_len)),
+            backend: MemPiece::new(piece_len),
             blocks_received: RwLock::new(vec![false; num_blocks]),
             notify: Arc::new(Notify::new()),
         }
     }
 
-    pub fn new_disk(id: usize, piece_len: usize, path: PathBuf) -> Self {
-        let num_blocks = piece_len.div_ceil(BLOCK_SIZE).max(1);
-        let (disk, size, complete, accessed) = DiskPiece::new(path, piece_len);
-        Self {
-            id,
-            piece_len,
-            size: AtomicI64::new(size),
-            complete: AtomicBool::new(complete),
-            accessed: AtomicI64::new(accessed),
-            priority: AtomicI32::new(PiecePriority::None.as_i32()),
-            backend: PieceBackend::Disk(disk),
-            blocks_received: RwLock::new(vec![complete; num_blocks]),
-            notify: Arc::new(Notify::new()),
-        }
-    }
-
     pub fn is_mem(&self) -> bool {
-        matches!(self.backend, PieceBackend::Mem(_))
-    }
-
-    pub fn disk_path(&self) -> Option<&PathBuf> {
-        match &self.backend {
-            PieceBackend::Disk(d) => Some(d.path()),
-            PieceBackend::Mem(_) => None,
-        }
+        true
     }
 
     pub fn size(&self) -> i64 {
@@ -260,20 +149,13 @@ impl Piece {
         self.priority.store(prio.as_i32(), Ordering::Release);
     }
 
-    /// Cost of this piece in cache eviction budget: full allocated buffer in RAM mode,
-    /// logical size in disk mode (matches Go `Piece.memCost`).
+    /// Cost of this piece in cache eviction budget: full allocated buffer in RAM.
     pub fn mem_cost(&self) -> i64 {
-        match &self.backend {
-            PieceBackend::Mem(m) => m.allocated(),
-            PieceBackend::Disk(_) => self.size(),
-        }
+        self.backend.allocated()
     }
 
     pub fn allocated_ram(&self) -> i64 {
-        match &self.backend {
-            PieceBackend::Mem(m) => m.allocated(),
-            PieceBackend::Disk(_) => 0,
-        }
+        self.backend.allocated()
     }
 
     pub fn notifier(&self) -> Arc<Notify> {
@@ -286,10 +168,7 @@ impl Piece {
 
     /// Writes `data` at `off`, returning `(bytes_written, newly_allocated, delta_size)`.
     pub fn write_at(&self, data: &[u8], off: usize) -> io::Result<(usize, bool, i64)> {
-        let (n, newly_allocated) = match &self.backend {
-            PieceBackend::Mem(m) => m.write_at(data, off)?,
-            PieceBackend::Disk(d) => (d.write_at(data, off)?, false),
-        };
+        let (n, newly_allocated) = self.backend.write_at(data, off)?;
         let mut delta_size = 0i64;
         if n > 0 {
             let old_size = self.size.load(Ordering::Acquire);
@@ -338,10 +217,7 @@ impl Piece {
 
     /// Reads bytes from this piece without checking completion (caller checks availability).
     pub fn read_at(&self, out: &mut [u8], off: usize) -> io::Result<usize> {
-        let n = match &self.backend {
-            PieceBackend::Mem(m) => m.read_at(out, off)?,
-            PieceBackend::Disk(d) => d.read_at(out, off)?,
-        };
+        let n = self.backend.read_at(out, off)?;
         if n > 0 {
             self.accessed.store(now_unix(), Ordering::Release);
         }
@@ -350,18 +226,12 @@ impl Piece {
 
     /// Reads the entire piece buffer for SHA-1 verification or seeding.
     pub fn read_full(&self) -> Option<Vec<u8>> {
-        match &self.backend {
-            PieceBackend::Mem(m) => m.read_full(),
-            PieceBackend::Disk(d) => d.read_full(),
-        }
+        self.backend.read_full()
     }
 
     /// Evaluates `f` over the full piece bytes without copying the RAM buffer (zero-copy SHA-1).
     pub fn verify_with(&self, f: impl FnOnce(&[u8]) -> bool) -> bool {
-        match &self.backend {
-            PieceBackend::Mem(m) => m.with_full_slice(f).unwrap_or(false),
-            PieceBackend::Disk(d) => d.read_full().as_deref().is_some_and(f),
-        }
+        self.backend.with_full_slice(f).unwrap_or(false)
     }
 
     /// Returns how many contiguous bytes starting at `off` are ready to be read.
@@ -408,10 +278,7 @@ impl Piece {
     /// Releases piece data and block flags without clearing its scheduling priority
     /// (used when re-downloading a piece after a SHA-1 mismatch or paranoid reset).
     pub fn release_keep_priority(&self) -> i64 {
-        match &self.backend {
-            PieceBackend::Mem(m) => m.release(),
-            PieceBackend::Disk(d) => d.release(),
-        }
+        self.backend.release();
         let old_size = self.size.swap(0, Ordering::AcqRel);
         self.complete.store(false, Ordering::Release);
         for b in self.blocks_received.write().iter_mut() {

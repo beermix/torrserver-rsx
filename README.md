@@ -2,7 +2,7 @@
 
 English | [Русский](README.ru.md)
 
-Pure-Rust, drop-in alternative to [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (`MatriX.153-rs`), compatible with LAMPA, TorrServer WebUI, DLNA, and WebDAV.
+Pure-Rust, drop-in alternative to [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (`TorrServer rsx 1.4`), compatible with LAMPA and TorrServer WebUI.
 
 ## Features
 
