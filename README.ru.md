@@ -30,19 +30,15 @@ curl -fsSL https://raw.githubusercontent.com/beermix/torrserver-rsx/main/install
 irm https://raw.githubusercontent.com/beermix/torrserver-rsx/main/install.ps1 | iex
 ```
 
-## Готовые бинарники
+## Готовый бинарник
 
-Доступны на странице [Releases](https://github.com/beermix/torrserver-rsx/releases/latest):
+Доступен на странице [Releases](https://github.com/beermix/torrserver-rsx/releases/latest):
 
 | Платформа | Файл |
 |---|---|
-| Linux x86_64 (static musl) | `torrserver-rsx-linux-amd64` |
 | Linux ARM64 (static musl) | `torrserver-rsx-linux-arm64` |
-| Linux ARMv7 (static musl) | `torrserver-rsx-linux-armv7` |
-| Windows x86_64 | `torrserver-rsx-windows-amd64.exe` |
-| macOS ARM64 / x86_64 (через Actions) | `torrserver-rsx-darwin-arm64` / `torrserver-rsx-darwin-amd64` |
 
-Контрольные суммы — в `checksums.txt`.
+Контрольная сумма — в `checksums.txt`.
 
 ## Запуск и основные флаги
 
