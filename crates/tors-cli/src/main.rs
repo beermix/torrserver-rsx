@@ -1,4 +1,4 @@
-//! TorrServer rsx CLI entrypoint.
+//! torrserver-rsx CLI entrypoint.
 
 mod dns;
 
@@ -19,7 +19,7 @@ use tors_settings::{
 #[command(
     name = "torrserver",
     version = tors_web::VERSION,
-    about = "TorrServer rsx — pure-Rust torrent streaming server"
+    about = "torrserver-rsx — pure-Rust torrent streaming server"
 )]
 pub struct Cli {
     /// web server port (default 8090)

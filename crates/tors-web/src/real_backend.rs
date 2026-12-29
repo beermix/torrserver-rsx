@@ -605,7 +605,7 @@ impl AsyncSeek for AsyncVirtualReader {
 
 // --- Production `RealBackend` ---
 
-/// Production `WebBackend` wiring all TorrServer rsx subsystems together.
+/// Production `WebBackend` wiring all torrserver-rsx subsystems together.
 pub struct RealBackend {
     pub store: Arc<SettingsStore>,
     pub args: ExecArgs,

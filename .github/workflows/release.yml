@@ -144,7 +144,7 @@ jobs:
           fi
 
           if ! gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GH_REPO" --title "$TAG (MatriX.153-rs)" --generate-notes
+            gh release create "$TAG" --repo "$GH_REPO" --title "torrserver-rsx ${TAG#v}" --generate-notes
           fi
 
           chmod +x torrserver-rsx-linux-* torrserver-rsx-darwin-* 2>/dev/null || true

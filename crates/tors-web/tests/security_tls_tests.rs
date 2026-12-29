@@ -230,7 +230,7 @@ async fn test_split_tls_serves_https_and_redirects_plain_http() {
         "resp={plain_resp}"
     );
 
-    // 2. TLS connection -> 200 TorrServer rsx 1.4
+    // 2. TLS connection -> 200 torrserver-rsx 1.4.0
     #[derive(Debug)]
     struct NoVerify;
     impl rustls::client::danger::ServerCertVerifier for NoVerify {

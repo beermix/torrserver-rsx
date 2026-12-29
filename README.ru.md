@@ -2,7 +2,7 @@
 
 [English](README.md) | Русский
 
-Аналог [YouROK/TorrServer](https://github.com/YouROK/TorrServer) на чистом Rust (`TorrServer rsx 1.4`), совместимый с LAMPA и WebUI.
+Аналог [YouROK/TorrServer](https://github.com/YouROK/TorrServer) на чистом Rust (`torrserver-rsx 1.4.0`), совместимый с LAMPA и WebUI.
 
 ## Возможности
 
@@ -22,7 +22,7 @@
 curl -fsSL https://raw.githubusercontent.com/beermix/torrserver-rsx/main/install.sh | sh
 ```
 
-Параметры: `--port 8090`, `--dir /path/to/data`, `--version v1.1.0`, `--bin-only`, `--uninstall`.
+Параметры: `--port 8090`, `--dir /path/to/data`, `--version v1.4.0`, `--bin-only`, `--uninstall`.
 
 **Windows (PowerShell):**
 

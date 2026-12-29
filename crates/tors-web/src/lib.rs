@@ -33,8 +33,8 @@ pub use backend::{
 pub use link::{parse_link, resolve_file_index, unescape_query, TorrentLinkSpec};
 pub use real_backend::{run_real_server, RealBackend, RealDiscResolver};
 
-/// Exact TorrServer rsx version returned by `GET /echo` and CLI `--version`.
-pub const VERSION: &str = "TorrServer rsx 1.4";
+/// Exact torrserver-rsx version returned by `GET /echo` and CLI `--version`.
+pub const VERSION: &str = concat!("torrserver-rsx ", env!("CARGO_PKG_VERSION"));
 
 /// Configuration for starting the HTTP/HTTPS web server.
 #[derive(Debug, Clone)]

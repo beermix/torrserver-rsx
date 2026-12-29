@@ -2,7 +2,7 @@
 
 English | [Русский](README.ru.md)
 
-Pure-Rust, drop-in alternative to [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (`TorrServer rsx 1.4`), compatible with LAMPA and TorrServer WebUI.
+Pure-Rust, drop-in alternative to [YouROK/TorrServer](https://github.com/YouROK/TorrServer) (`torrserver-rsx 1.4.0`), compatible with LAMPA and TorrServer WebUI.
 
 ## Features
 
@@ -22,7 +22,7 @@ Pure-Rust, drop-in alternative to [YouROK/TorrServer](https://github.com/YouROK/
 curl -fsSL https://raw.githubusercontent.com/beermix/torrserver-rsx/main/install.sh | sh
 ```
 
-Options: `--port 8090`, `--dir /path/to/data`, `--version v1.1.0`, `--bin-only`, `--uninstall`.
+Options: `--port 8090`, `--dir /path/to/data`, `--version v1.4.0`, `--bin-only`, `--uninstall`.
 
 **Windows (PowerShell):**
 
