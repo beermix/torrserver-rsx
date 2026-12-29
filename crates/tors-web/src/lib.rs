@@ -38,7 +38,7 @@ pub use link::{parse_link, resolve_file_index, unescape_query, TorrentLinkSpec};
 pub use real_backend::{run_real_server, RealBackend, RealDiscResolver};
 
 /// Exact TorrServer Rust port version returned by `GET /echo`.
-pub const VERSION: &str = "MatriX.153-rs";
+pub const VERSION: &str = concat!("MatriX.153-rs-", env!("CARGO_PKG_VERSION"));
 
 /// Configuration for starting the HTTP/HTTPS web server.
 #[derive(Debug, Clone)]

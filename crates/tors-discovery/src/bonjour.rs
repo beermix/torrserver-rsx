@@ -39,7 +39,7 @@ impl Default for BonjourConfig {
             http_port: 8090,
             ssl_enabled: false,
             ssl_port: 8091,
-            version: "MatriX.153-rs".to_string(),
+            version: concat!("MatriX.153-rs-", env!("CARGO_PKG_VERSION")).to_string(),
             announce_interval: Duration::from_secs(60),
         }
     }

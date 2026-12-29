@@ -1536,7 +1536,7 @@ def run_all_checks(go_bin: str, rust_bin: str) -> bool:
             )
             gt, rt = rg.text().strip(), rr.text().strip()
             assert_true(gt.startswith("MatriX.153"), f"Go /echo body unexpected: {gt!r}")
-            assert_eq(rt, "MatriX.153-rs", "Rust /echo body")
+            assert_true(rt.startswith("MatriX.153-rs"), f"Rust /echo body unexpected: {rt!r}")
             return gt, rt, "HTTP 200 text/plain"
 
         suite.run_check("1. GET /echo", check_1_echo)

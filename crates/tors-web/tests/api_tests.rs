@@ -179,7 +179,7 @@ async fn test_echo_version() {
     let (status, headers, bytes) = body_bytes(resp).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8(bytes).unwrap(), VERSION);
-    assert_eq!(VERSION, "MatriX.153-rs");
+    assert_eq!(VERSION, concat!("MatriX.153-rs-", env!("CARGO_PKG_VERSION")));
     assert!(headers
         .get(header::CONTENT_TYPE)
         .unwrap()
