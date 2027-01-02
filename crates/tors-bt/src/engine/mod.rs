@@ -9,6 +9,6 @@ pub mod server;
 pub mod torrent;
 pub mod tracker;
 
-pub use server::{BtServer, TorrentManager};
+pub use server::{BtServer, TorrentListEntry, TorrentManager};
 pub use torrent::{PreloadGuard, StreamGuard, Torrent, active_streams};
 pub use tracker::{AnnounceEvent, AnnounceParams, AnnounceResponse, TrackerClient};

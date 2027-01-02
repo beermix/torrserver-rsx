@@ -172,6 +172,50 @@ pub struct StreamHeaders {
     pub dlna: bool,
 }
 
+fn is_rfc5987_attr_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// Formats an RFC 6266 / RFC 5987 `inline` `Content-Disposition` header value that always
+/// satisfies HTTP ASCII header rules (`HeaderValue::from_str`), preserving Unicode filenames
+/// via `filename*=UTF-8''...`.
+pub fn format_inline_content_disposition(file_name: &str) -> String {
+    let is_safe_ascii = !file_name.is_empty()
+        && file_name
+            .bytes()
+            .all(|b| (0x20..=0x7E).contains(&b) && b != b'"' && b != b'\\');
+    if is_safe_ascii {
+        return format!("inline; filename=\"{file_name}\"");
+    }
+
+    let mut fallback = String::with_capacity(file_name.len());
+    for ch in file_name.chars() {
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) && ch != '"' && ch != '\\' {
+            fallback.push(ch);
+        } else {
+            fallback.push('_');
+        }
+    }
+    if fallback.is_empty() {
+        fallback.push_str("file");
+    }
+
+    let mut encoded = String::with_capacity(file_name.len() * 2);
+    for b in file_name.bytes() {
+        if is_rfc5987_attr_char(b) {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut encoded, "%{b:02X}");
+        }
+    }
+    format!("inline; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
 impl StreamHeaders {
     pub fn for_torrent_file(hash: &str, file_path: &str, timeout_secs: Option<i64>) -> Self {
         let etag_raw = format!("{hash}/{file_path}");
@@ -180,11 +224,10 @@ impl StreamHeaders {
             .next()
             .unwrap_or(file_path)
             .to_string();
-        let safe_name = file_name.replace('"', "'");
         Self {
             content_type: mime_type_for_path(file_path).to_string(),
             etag: Some(format!("\"{}\"", hex::encode(etag_raw.as_bytes()))),
-            content_disposition: Some(format!("inline; filename=\"{safe_name}\"")),
+            content_disposition: Some(format_inline_content_disposition(&file_name)),
             file_name,
             stream_timeout_secs: timeout_secs,
             dlna: true,
@@ -499,5 +542,26 @@ impl PlainResp for (StatusCode, String) {
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_supports_ascii_and_rfc5987_unicode() {
+        let ascii = format_inline_content_disposition("Movie.2026.mkv");
+        assert_eq!(ascii, "inline; filename=\"Movie.2026.mkv\"");
+        assert!(HeaderValue::from_str(&ascii).is_ok());
+
+        let cyr = format_inline_content_disposition("Серия 01 \"Пилот\".mkv");
+        assert!(cyr.contains("filename*=UTF-8''"), "got: {cyr}");
+        assert!(cyr.ends_with(".mkv"), "got: {cyr}");
+        assert!(HeaderValue::from_str(&cyr).is_ok(), "invalid header: {cyr}");
+
+        let emoji = format_inline_content_disposition("🎬 Фильм.mp4");
+        assert!(emoji.contains("filename*=UTF-8''"), "got: {emoji}");
+        assert!(HeaderValue::from_str(&emoji).is_ok(), "invalid header: {emoji}");
     }
 }

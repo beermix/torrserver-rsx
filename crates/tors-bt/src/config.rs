@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tors_settings::{BtSets, ExecArgs, SettingsStore, TorrentDb};
+use tors_settings::{BtSets, ExecArgs, FileStatEntry, SettingsStore, TorrentMeta};
 use url::Url;
 
 use crate::link::{InfoHash, TorrentSpec};
@@ -151,12 +151,14 @@ pub struct BtConfig {
     pub trackers_list_url: String,
     pub default_trackers: String,
     pub torrent_disconnect_timeout: i32,
+    /// Retained for API/WebUI compatibility (no-op inside `BtServer`).
     pub enable_debug: bool,
 
     // Networking
     pub enable_ipv6: bool,
     pub disable_tcp: bool,
     pub disable_utp: bool,
+    /// Retained for API/WebUI compatibility (UPnP is not active in torrserver-rsx).
     pub disable_upnp: bool,
     pub disable_dht: bool,
     pub disable_pex: bool,
@@ -312,19 +314,37 @@ impl BtConfig {
     }
 }
 
-/// Persistent torrent database entry (mirrors `settings.TorrentDB`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TorrentDbRecord {
+/// Lightweight persistent torrent metadata (NO `info_bytes`, pre-computed `name` & `file_stats`).
+#[derive(Debug, Clone, Default)]
+pub struct TorrentMetaRecord {
     pub info_hash: InfoHash,
     pub trackers: Vec<Vec<String>>,
-    pub info_bytes: Option<Vec<u8>>,
     pub display_name: String,
+    pub name: String,
     pub title: String,
     pub category: String,
     pub poster: String,
     pub data: String,
     pub timestamp: i64,
     pub size: i64,
+    pub file_stats: Vec<TorrentFileStat>,
+}
+
+/// Persistent torrent database entry (metadata + optional cold `info_bytes`).
+#[derive(Debug, Clone, Default)]
+pub struct TorrentDbRecord {
+    pub info_hash: InfoHash,
+    pub trackers: Vec<Vec<String>>,
+    pub info_bytes: Option<Arc<[u8]>>,
+    pub display_name: String,
+    pub name: String,
+    pub title: String,
+    pub category: String,
+    pub poster: String,
+    pub data: String,
+    pub timestamp: i64,
+    pub size: i64,
+    pub file_stats: Vec<TorrentFileStat>,
 }
 
 impl TorrentDbRecord {
@@ -338,14 +358,83 @@ impl TorrentDbRecord {
             peer_addrs: Vec::new(),
         }
     }
+
+    pub fn to_meta_record(&self) -> TorrentMetaRecord {
+        TorrentMetaRecord {
+            info_hash: self.info_hash,
+            trackers: self.trackers.clone(),
+            display_name: self.display_name.clone(),
+            name: self.name.clone(),
+            title: self.title.clone(),
+            category: self.category.clone(),
+            poster: self.poster.clone(),
+            data: self.data.clone(),
+            timestamp: self.timestamp,
+            size: self.size,
+            file_stats: self.file_stats.clone(),
+        }
+    }
 }
 
 /// Storage abstraction for saved torrents (implemented over `tors-settings` by `tors-web`/`tors-cli`,
 /// or in-memory for standalone/unit tests).
 pub trait TorrentStore: Send + Sync {
+    /// Returns the full record including cold `info_bytes` (used when activating a torrent).
     fn get_torrent(&self, hash: InfoHash) -> Option<TorrentDbRecord>;
+
+    /// Returns lightweight metadata WITHOUT loading cold `info_bytes`.
+    fn get_torrent_meta(&self, hash: InfoHash) -> Option<TorrentMetaRecord> {
+        self.get_torrent(hash).map(|r| r.to_meta_record())
+    }
+
+    /// Lists lightweight metadata for all saved torrents WITHOUT loading cold `info_bytes`.
+    fn list_torrent_metas(&self) -> Vec<TorrentMetaRecord> {
+        self.list_torrents()
+            .into_iter()
+            .map(|r| r.to_meta_record())
+            .collect()
+    }
+
+    /// Saves full torrent metadata + optional `info_bytes`.
     fn save_torrent(&self, record: TorrentDbRecord);
+
+    /// Updates only lightweight metadata without rewriting cold `info_bytes`.
+    fn update_torrent_meta(&self, meta: TorrentMetaRecord) {
+        if let Some(mut existing) = self.get_torrent(meta.info_hash) {
+            existing.title = meta.title;
+            existing.poster = meta.poster;
+            existing.category = meta.category;
+            existing.data = meta.data;
+            existing.timestamp = meta.timestamp;
+            existing.size = meta.size;
+            if !meta.name.is_empty() {
+                existing.name = meta.name;
+            }
+            if !meta.file_stats.is_empty() {
+                existing.file_stats = meta.file_stats;
+            }
+            self.save_torrent(existing);
+        }
+    }
+
+    /// Removes a torrent (and associated metadata/info/cache/viewed in persistent stores).
     fn remove_torrent(&self, hash: InfoHash);
+
+    /// Removes all saved torrents in a single batch when supported.
+    fn wipe_torrents(&self) -> usize {
+        let hashes: Vec<InfoHash> = self
+            .list_torrent_metas()
+            .into_iter()
+            .map(|m| m.info_hash)
+            .collect();
+        let n = hashes.len();
+        for h in hashes {
+            self.remove_torrent(h);
+        }
+        n
+    }
+
+    /// Lists full torrent records (compatibility helper; hot paths should use `list_torrent_metas`).
     fn list_torrents(&self) -> Vec<TorrentDbRecord>;
 }
 
@@ -374,12 +463,19 @@ impl TorrentStore for InMemoryTorrentStore {
         self.inner.write().remove(&hash);
     }
 
+    fn wipe_torrents(&self) -> usize {
+        let mut map = self.inner.write();
+        let n = map.len();
+        map.clear();
+        n
+    }
+
     fn list_torrents(&self) -> Vec<TorrentDbRecord> {
         self.inner.read().values().cloned().collect()
     }
 }
 
-/// Persistent `TorrentStore` backed directly by `tors_settings::SettingsStore`.
+/// Persistent `TorrentStore` backed directly by `tors_settings::SettingsStore` (v2 split schema).
 pub struct SettingsTorrentStore {
     store: Arc<SettingsStore>,
 }
@@ -389,68 +485,153 @@ impl SettingsTorrentStore {
         Self { store }
     }
 
-    fn from_db(db: TorrentDb) -> Option<TorrentDbRecord> {
-        let info_hash = InfoHash::from_hex_or_base32(&db.info_hash)?;
-        let info_bytes = db.decode_info_bytes();
-        Some(TorrentDbRecord {
+    fn meta_from_settings(meta: TorrentMeta) -> Option<TorrentMetaRecord> {
+        let info_hash = InfoHash::from_hex_or_base32(&meta.info_hash)?;
+        Some(TorrentMetaRecord {
             info_hash,
-            trackers: db.trackers.unwrap_or_default(),
-            info_bytes,
-            display_name: db.display_name,
-            title: db.title,
-            category: db.category,
-            poster: db.poster,
-            data: db.data,
-            timestamp: db.timestamp,
-            size: db.size,
+            trackers: meta.trackers,
+            display_name: meta.display_name,
+            name: meta.name,
+            title: meta.title,
+            category: meta.category,
+            poster: meta.poster,
+            data: meta.data,
+            timestamp: meta.timestamp,
+            size: meta.size,
+            file_stats: meta
+                .file_stats
+                .into_iter()
+                .map(|f| TorrentFileStat {
+                    id: f.id,
+                    path: f.path,
+                    length: f.length,
+                })
+                .collect(),
         })
     }
 
-    fn to_db(rec: &TorrentDbRecord) -> TorrentDb {
-        let mut db = TorrentDb {
-            trackers: if rec.trackers.is_empty() {
-                None
-            } else {
-                Some(rec.trackers.clone())
-            },
+    fn meta_to_settings(rec: &TorrentMetaRecord) -> TorrentMeta {
+        TorrentMeta {
             info_hash: rec.info_hash.to_hex(),
-            info_bytes: None,
+            trackers: rec.trackers.clone(),
             display_name: rec.display_name.clone(),
+            name: rec.name.clone(),
             title: rec.title.clone(),
             category: rec.category.clone(),
             poster: rec.poster.clone(),
             data: rec.data.clone(),
             timestamp: rec.timestamp,
             size: rec.size,
-            ..Default::default()
-        };
-        if let Some(ref bytes) = rec.info_bytes {
-            db.set_info_bytes(bytes);
+            file_stats: rec
+                .file_stats
+                .iter()
+                .map(|f| FileStatEntry {
+                    id: f.id,
+                    path: f.path.clone(),
+                    length: f.length,
+                })
+                .collect(),
         }
-        db
     }
 }
 
 impl TorrentStore for SettingsTorrentStore {
     fn get_torrent(&self, hash: InfoHash) -> Option<TorrentDbRecord> {
+        let hex = hash.to_hex();
+        let meta = self.store.get_torrent_meta(&hex)?;
+        let rec = Self::meta_from_settings(meta)?;
+        let info_bytes = self.store.get_torrent_info_bytes(&hex).map(Arc::<[u8]>::from);
+        Some(TorrentDbRecord {
+            info_hash: rec.info_hash,
+            trackers: rec.trackers,
+            info_bytes,
+            display_name: rec.display_name,
+            name: rec.name,
+            title: rec.title,
+            category: rec.category,
+            poster: rec.poster,
+            data: rec.data,
+            timestamp: rec.timestamp,
+            size: rec.size,
+            file_stats: rec.file_stats,
+        })
+    }
+
+    fn get_torrent_meta(&self, hash: InfoHash) -> Option<TorrentMetaRecord> {
         self.store
-            .get_torrent(&hash.to_hex())
-            .and_then(Self::from_db)
+            .get_torrent_meta(&hash.to_hex())
+            .and_then(Self::meta_from_settings)
+    }
+
+    fn list_torrent_metas(&self) -> Vec<TorrentMetaRecord> {
+        self.store
+            .list_torrent_metas()
+            .into_iter()
+            .filter_map(Self::meta_from_settings)
+            .collect()
     }
 
     fn save_torrent(&self, record: TorrentDbRecord) {
-        self.store.add_torrent(Self::to_db(&record));
+        let meta = Self::meta_to_settings(&record.to_meta_record());
+        if let Err(e) = self
+            .store
+            .save_torrent_meta_and_info(meta, record.info_bytes.as_deref())
+        {
+            tracing::warn!("SettingsTorrentStore.save_torrent({}) failed: {e}", record.info_hash);
+        }
+    }
+
+    fn update_torrent_meta(&self, meta: TorrentMetaRecord) {
+        let s_meta = Self::meta_to_settings(&meta);
+        if let Err(e) = self.store.update_torrent_meta(s_meta) {
+            tracing::warn!(
+                "SettingsTorrentStore.update_torrent_meta({}) failed: {e}",
+                meta.info_hash
+            );
+        }
     }
 
     fn remove_torrent(&self, hash: InfoHash) {
-        self.store.rem_torrent(&hash.to_hex());
+        if let Err(e) = self.store.rem_torrent(&hash.to_hex()) {
+            tracing::warn!("SettingsTorrentStore.remove_torrent({hash}) failed: {e}");
+        }
+    }
+
+    fn wipe_torrents(&self) -> usize {
+        match self.store.wipe_torrents() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!("SettingsTorrentStore.wipe_torrents failed: {e}");
+                0
+            }
+        }
     }
 
     fn list_torrents(&self) -> Vec<TorrentDbRecord> {
         self.store
-            .list_torrents()
+            .list_torrent_metas()
             .into_iter()
-            .filter_map(Self::from_db)
+            .filter_map(|meta| {
+                let rec = Self::meta_from_settings(meta)?;
+                let info_bytes = self
+                    .store
+                    .get_torrent_info_bytes(&rec.info_hash.to_hex())
+                    .map(Arc::<[u8]>::from);
+                Some(TorrentDbRecord {
+                    info_hash: rec.info_hash,
+                    trackers: rec.trackers,
+                    info_bytes,
+                    display_name: rec.display_name,
+                    name: rec.name,
+                    title: rec.title,
+                    category: rec.category,
+                    poster: rec.poster,
+                    data: rec.data,
+                    timestamp: rec.timestamp,
+                    size: rec.size,
+                    file_stats: rec.file_stats,
+                })
+            })
             .collect()
     }
 }

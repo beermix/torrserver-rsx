@@ -299,8 +299,8 @@ async fn test_torrents_list_vs_get_wait() {
         fn cache_state(&self, h: &str) -> Option<tors_web::CacheStateDto> { self.inner.cache_state(h) }
         fn open_stream(&self, h: &str, id: i32, c: CancellationToken) -> BoxFuture<'_, anyhow::Result<OpenedStream>> { self.inner.open_stream(h, id, c) }
         fn read_file(&self, h: &str, id: i32, m: usize, c: CancellationToken) -> BoxFuture<'_, anyhow::Result<Vec<u8>>> { self.inner.read_file(h, id, m, c) }
-        fn set_viewed(&self, e: tors_web::ViewedEntryDto) { self.inner.set_viewed(e) }
-        fn rem_viewed(&self, e: tors_web::ViewedEntryDto) { self.inner.rem_viewed(e) }
+        fn set_viewed(&self, e: tors_web::ViewedEntryDto) -> anyhow::Result<()> { self.inner.set_viewed(e) }
+        fn rem_viewed(&self, e: tors_web::ViewedEntryDto) -> anyhow::Result<()> { self.inner.rem_viewed(e) }
         fn list_viewed(&self, h: &str) -> Vec<tors_web::ViewedEntryDto> { self.inner.list_viewed(h) }
         fn data_dir(&self) -> PathBuf { self.inner.data_dir() }
     }
@@ -686,11 +686,21 @@ async fn test_webui_assets_cache_control_and_etag() {
     let dir = TempDir::new("webui");
     let (app, _, _) = make_app(&dir, |_| {});
 
+    let manifest_raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/asset-manifest.json"),
+    )
+    .unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let main_js_rel = manifest["entrypoints"][0]
+        .as_str()
+        .expect("asset-manifest.json must list entrypoints[0]");
+    let main_js = format!("/{}", main_js_rel.trim_start_matches("./").trim_start_matches('/'));
+
     for (path, want_cc) in [
         ("/", "no-cache"),
         ("/index.html", "no-cache"),
         ("/site.webmanifest", "no-cache"),
-        ("/static/js/main.4bc72733.js", "public, max-age=31536000, immutable"),
+        (main_js.as_str(), "public, max-age=31536000, immutable"),
     ] {
         let r = app
             .clone()
@@ -812,4 +822,139 @@ fn test_media_base_url_self_signed_vs_flags() {
     };
     let state_strict = AppState::new(cfg_strict, backend);
     assert_eq!(media_base_url(&state_strict, &headers, true), "https://192.168.1.2:8091");
+}
+
+#[tokio::test]
+async fn test_unauth_stream_cannot_overwrite_db_torrent_metadata() {
+    let dir = TempDir::new("auth_meta_inject");
+    std::fs::write(dir.0.join("accs.db"), r#"{"admin":"secret"}"#).unwrap();
+    let (app, backend, _) = make_app(&dir, |c| {
+        c.http_auth = true;
+    });
+    let hash = "dddddddddddddddddddddddddddddddddddddddd";
+    let mut files = HashMap::new();
+    files.insert(1, b"hello".to_vec());
+    backend.insert_mock_torrent(
+        TorrentStatusDto {
+            hash: hash.into(),
+            title: "OriginalTitle".into(),
+            poster: "https://orig/p.jpg".into(),
+            category: "movie".into(),
+            stat: 5, // TORRENT_IN_DB
+            raw_file_count: 1,
+            file_stats: Some(vec![TorrentFileStatDto {
+                id: 1,
+                path: "Фильм.mp4".into(),
+                length: 5,
+            }]),
+            ..Default::default()
+        },
+        files,
+    );
+
+    let r = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/stream?link={hash}&index=1&play&title=EVIL&poster=http://evil&category=hack"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cd = r
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .expect("RFC 5987 Content-Disposition must be present for Cyrillic filename")
+        .to_str()
+        .unwrap();
+    assert!(cd.contains("filename*=UTF-8''"), "cd={cd}");
+    let after = backend.get_torrent(hash).unwrap();
+    assert_eq!(after.title, "OriginalTitle");
+    assert_eq!(after.poster, "https://orig/p.jpg");
+    assert_eq!(after.category, "movie");
+}
+
+#[tokio::test]
+async fn test_mcp_full_tools_and_errors() {
+    let dir = TempDir::new("mcp_full");
+    let (app, backend, _) = make_app(&dir, |_| {});
+    let hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    backend.insert_mock_torrent(
+        TorrentStatusDto {
+            hash: hash.into(),
+            title: "Тестовый сериал".into(),
+            category: "tv".into(),
+            stat: 5,
+            raw_file_count: 2,
+            file_stats: Some(vec![
+                TorrentFileStatDto {
+                    id: 1,
+                    path: "Show.S01E01.mkv".into(),
+                    length: 100,
+                },
+                TorrentFileStatDto {
+                    id: 2,
+                    path: "Show.S01E02.mkv".into(),
+                    length: 100,
+                },
+            ]),
+            ..Default::default()
+        },
+        HashMap::new(),
+    );
+    backend
+        .set_viewed(tors_web::backend::ViewedEntryDto {
+            hash: hash.into(),
+            file_index: 1,
+            timecode: 120.0,
+        })
+        .unwrap();
+
+    async fn post_mcp(app: &axum::Router, body: &str) -> serde_json::Value {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::HOST, "192.168.1.1:8090")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let (_, _, b) = body_bytes(r).await;
+        serde_json::from_slice(&b).unwrap()
+    }
+
+    let init = post_mcp(&app, r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "torrserver");
+
+    let list = post_mcp(&app, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).await;
+    assert!(list["result"]["tools"].as_array().unwrap().len() >= 14);
+
+    let next = post_mcp(
+        &app,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_next_unwatched","arguments":{"query":"тестовый"}}}"#,
+    )
+    .await;
+    assert_eq!(next["result"]["isError"], false);
+    assert_eq!(next["result"]["structuredContent"]["file_index"], 2);
+    assert!(
+        next["result"]["structuredContent"]["play_url"]
+            .as_str()
+            .unwrap()
+            .contains("192.168.1.1:8090")
+    );
+
+    let bad_json = post_mcp(&app, "{not-json").await;
+    assert_eq!(bad_json["error"]["code"], -32700);
+
+    let bad_method = post_mcp(&app, r#"{"jsonrpc":"2.0","id":4,"method":"no_such"}"#).await;
+    assert_eq!(bad_method["error"]["code"], -32601);
 }

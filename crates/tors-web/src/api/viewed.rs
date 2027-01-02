@@ -37,22 +37,28 @@ pub async fn viewed(
             if req.hash.is_empty() {
                 return Err(ApiError::bad_request("hash is required"));
             }
-            state.backend.set_viewed(ViewedEntryDto {
-                hash: req.hash.to_ascii_lowercase(),
-                file_index: req.file_index,
-                timecode: req.timecode,
-            });
+            state
+                .backend
+                .set_viewed(ViewedEntryDto {
+                    hash: req.hash.to_ascii_lowercase(),
+                    file_index: req.file_index,
+                    timecode: req.timecode,
+                })
+                .map_err(|e| ApiError::internal(e.to_string()))?;
             Ok(StatusCode::OK.into_response())
         }
         "rem" => {
             if req.hash.is_empty() {
                 return Err(ApiError::bad_request("hash is required"));
             }
-            state.backend.rem_viewed(ViewedEntryDto {
-                hash: req.hash.to_ascii_lowercase(),
-                file_index: req.file_index,
-                timecode: req.timecode,
-            });
+            state
+                .backend
+                .rem_viewed(ViewedEntryDto {
+                    hash: req.hash.to_ascii_lowercase(),
+                    file_index: req.file_index,
+                    timecode: req.timecode,
+                })
+                .map_err(|e| ApiError::internal(e.to_string()))?;
             Ok(StatusCode::OK.into_response())
         }
         "list" => {

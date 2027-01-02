@@ -2,7 +2,6 @@
 //! P2P IP blocklist, remote trackers mirror manager, image URL verifier,
 //! pure-Rust `rustls-rustcrypto` HTTP client builder, and async token-bucket rate limiter.
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -41,51 +40,7 @@ udp://explodie.org:6969/announce
 udp://209.141.59.16:6969/announce
 udp://185.121.168.96:1337/announce";
 
-/// Natural numeric string comparator matching Go `server/utils/strings.go::CompareStrings`.
-pub fn compare_strings(first: &str, second: &str) -> Ordering {
-    if first == second {
-        return Ordering::Equal;
-    }
-    let fb = first.as_bytes();
-    let sb = second.as_bytes();
-    let min_len = fb.len().min(sb.len());
-    let mut prefix_len = 0;
-    while prefix_len < min_len && fb[prefix_len] == sb[prefix_len] {
-        prefix_len += 1;
-    }
-    // Back up to the first digit of a number the common prefix ends in ("1" of "1" and "10")
-    while prefix_len > 0 && fb[prefix_len - 1].is_ascii_digit() {
-        prefix_len -= 1;
-    }
-    let r1 = &first[prefix_len..];
-    let r2 = &second[prefix_len..];
-
-    let n1 = number_prefix(r1);
-    let n2 = number_prefix(r2);
-    match (n1, n2) {
-        (Some(a), Some(b)) => {
-            if a == b {
-                r1.cmp(r2)
-            } else {
-                a.cmp(&b)
-            }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => r1.cmp(r2),
-    }
-}
-
-fn number_prefix(s: &str) -> Option<u128> {
-    let end = s
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if end == 0 {
-        return None;
-    }
-    s[..end].parse::<u128>().ok()
-}
+pub use tors_settings::compare_strings;
 
 /// Human-readable byte formatter matching Go `server/utils/strings.go::Format`.
 pub fn format_bytes(b: f64) -> String {

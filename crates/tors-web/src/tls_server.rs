@@ -31,6 +31,9 @@ pub const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 /// How long a newly accepted connection on the HTTPS port may stay silent before drop.
 pub const SNIFF_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a TLS handshake may stay incomplete after ClientHello byte `0x16` before drop.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How long repeated TLS handshake errors from one client stay unlogged.
 pub const TLS_ERROR_QUIET_PERIOD: Duration = Duration::from_secs(600);
 
@@ -312,13 +315,19 @@ pub async fn run_split_tls_listener(
                         tokio::spawn(async move {
                             match sniff_is_tls(&stream, SNIFF_TIMEOUT).await {
                                 Ok(true) => {
-                                    match acc.accept(stream).await {
-                                        Ok(tls_stream) => {
+                                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
+                                        Ok(Ok(tls_stream)) => {
                                             serve_conn(tls_stream, peer, r, true).await;
                                         }
-                                        Err(e) => {
+                                        Ok(Err(e)) => {
                                             let host = peer.ip().to_string();
                                             if let Some(msg) = thr.should_log(&host, &e.to_string()) {
+                                                tracing::warn!("{msg}");
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let host = peer.ip().to_string();
+                                            if let Some(msg) = thr.should_log(&host, "TLS handshake timeout") {
                                                 tracing::warn!("{msg}");
                                             }
                                         }

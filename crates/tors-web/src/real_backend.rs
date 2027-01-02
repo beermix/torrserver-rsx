@@ -17,9 +17,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use tors_bt::{
-    open_torrent_file, parse_from_bytes, parse_link as bt_parse_link, BtConfig,
-    BtServer, Cache, CacheState, DiscResolver, ProxyMode, SettingsTorrentStore, SyncTorrReader,
-    Torrent, TorrentFileStat, TorrentStatus,
+    open_torrent_file, parse_from_bytes, parse_link as bt_parse_link, BtConfig, BtServer, Cache,
+    CacheState, DiscResolver, ProxyMode, SettingsTorrentStore, SyncTorrReader, Torrent,
+    TorrentFileStat, TorrentListEntry, TorrentStatus,
 };
 use tors_disc::{
     build_file_stats, deserialize_disc_plan, open_virtual_reader_with_options, resolve_torrent,
@@ -27,10 +27,10 @@ use tors_disc::{
     VirtualEntry, VirtualStreamReader, DEFAULT_STREAM_READAHEAD, ID_BASE_BDMV,
 };
 use tors_media::ffprobe;
-use tors_settings::{BtSets, ExecArgs, SettingsStore, Viewed};
+use tors_settings::{BtSets, ExecArgs, SettingsStore, TmdbConfig, Viewed};
 
 use crate::backend::{
-    BtSetsDto, CacheStateDto, ItemStateDto, OpenedStream, ReaderStateDto,
+    BtSetsDto, CacheStateDto, ItemStateDto, OpenedStream, ReaderStateDto, TmdbConfigDto,
     TorrentFileStatDto, TorrentStatusDto, ViewedEntryDto, WebBackend,
 };
 use crate::link::TorrentLinkSpec;
@@ -111,7 +111,23 @@ impl RealDiscResolver {
         let key = hash.to_ascii_lowercase();
         self.inner.mem_cache.write().remove(&key);
         self.inner.retry_after.lock().remove(&key);
-        self.inner.store.rem_disc_cache(&key);
+        if let Err(e) = self.inner.store.rem_disc_cache(&key) {
+            tracing::warn!("rem_disc_cache({key}) failed: {e}");
+        }
+    }
+
+    /// Invalidates only the in-memory virtual disc cache (when persistent removal is handled
+    /// atomically by `rem_torrent` / `wipe_torrents`).
+    pub fn invalidate_memory(&self, hash: &str) {
+        let key = hash.to_ascii_lowercase();
+        self.inner.mem_cache.write().remove(&key);
+        self.inner.retry_after.lock().remove(&key);
+    }
+
+    /// Clears all in-memory virtual disc cache entries.
+    pub fn invalidate_all_memory(&self) {
+        self.inner.mem_cache.write().clear();
+        self.inner.retry_after.lock().clear();
     }
 
     /// Looks up a cached `DiscPlan` (memory first, then `store.get_disc_cache`).
@@ -227,8 +243,10 @@ impl DiscResolver for RealDiscResolver {
                             .await;
                     match res {
                         Ok(Ok(Some(plan))) => {
-                            if let Ok(bytes) = serialize_disc_plan(&plan) {
-                                bg_inner.store.set_disc_cache(&bg_key, &bytes);
+                            if let Ok(bytes) = serialize_disc_plan(&plan)
+                                && let Err(e) = bg_inner.store.set_disc_cache(&bg_key, &bytes)
+                            {
+                                tracing::warn!("set_disc_cache({bg_key}) failed: {e}");
                             }
                             bg_inner.retry_after.lock().remove(&bg_key);
                             bg_inner.mem_cache.write().insert(bg_key, Some(plan));
@@ -612,6 +630,7 @@ pub struct RealBackend {
     pub config: ServerConfig,
     pub bt: Arc<BtServer>,
     pub disc: Arc<RealDiscResolver>,
+    ffprobe_sem: Arc<tokio::sync::Semaphore>,
     shutdown_flag: RwLock<bool>,
 }
 
@@ -623,6 +642,7 @@ impl RealBackend {
         args: ExecArgs,
     ) -> anyhow::Result<Arc<Self>> {
         let bt_cfg = BtConfig::from_settings(&store.btsets(), &args, &config.path);
+        store.start_background_flusher();
         let disc = RealDiscResolver::new(Arc::clone(&store));
         let bt_store = Arc::new(SettingsTorrentStore::new(Arc::clone(&store)));
         let bt = BtServer::new(bt_cfg, bt_store);
@@ -636,6 +656,7 @@ impl RealBackend {
             config,
             bt,
             disc,
+            ffprobe_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             shutdown_flag: RwLock::new(false),
         }))
     }
@@ -656,32 +677,94 @@ impl RealBackend {
     }
 }
 
-// --- DTO Conversions ---
+// --- DTO Conversions (direct field mapping, zero intermediate serde_json::Value) ---
 
 fn btsets_to_dto(sets: &BtSets) -> BtSetsDto {
-    let val = serde_json::to_value(sets).unwrap_or(serde_json::Value::Object(Default::default()));
-    serde_json::from_value(val).unwrap_or_else(|e| {
-        tracing::error!("btsets_to_dto conversion failed: {e}");
-        BtSetsDto::default()
-    })
+    BtSetsDto {
+        cache_size: sets.cache_size,
+        reader_read_ahead: sets.reader_read_ahead,
+        preload_cache: sets.preload_cache,
+        force_encrypt: sets.force_encrypt,
+        retrackers_mode: sets.retrackers_mode,
+        default_trackers: sets.default_trackers.clone(),
+        trackers_list_url: sets.trackers_list_url.clone(),
+        torrent_disconnect_timeout: sets.torrent_disconnect_timeout,
+        enable_debug: sets.enable_debug,
+        enable_ipv6: sets.enable_ipv6,
+        disable_tcp: sets.disable_tcp,
+        disable_utp: sets.disable_utp,
+        disable_upnp: sets.disable_upnp,
+        disable_dht: sets.disable_dht,
+        disable_pex: sets.disable_pex,
+        disable_upload: sets.disable_upload,
+        download_rate_limit: sets.download_rate_limit,
+        upload_rate_limit: sets.upload_rate_limit,
+        connections_limit: sets.connections_limit,
+        peers_listen_port: sets.peers_listen_port,
+        ssl_port: sets.ssl_port,
+        ssl_cert: sets.ssl_cert.clone(),
+        ssl_key: sets.ssl_key.clone(),
+        store_settings_in_json: sets.store_settings_in_json,
+        store_viewed_in_json: sets.store_viewed_in_json,
+        track_timecode: sets.track_timecode,
+        enable_virtual_discs: sets.enable_virtual_discs,
+        show_raw_disc_files: sets.show_raw_disc_files,
+        tmdb_settings: TmdbConfigDto {
+            api_key: sets.tmdb_settings.api_key.clone(),
+            api_url: sets.tmdb_settings.api_url.clone(),
+            image_url: sets.tmdb_settings.image_url.clone(),
+            image_url_ru: sets.tmdb_settings.image_url_ru.clone(),
+        },
+        merge_all_m3u: sets.merge_all_m3u,
+        extra: HashMap::new(),
+    }
 }
 
 fn dto_to_btsets(dto: &BtSetsDto) -> BtSets {
-    let val = serde_json::to_value(dto).unwrap_or(serde_json::Value::Object(Default::default()));
-    serde_json::from_value(val).unwrap_or_else(|e| {
-        tracing::error!("dto_to_btsets conversion failed: {e}");
-        BtSets::default()
-    })
+    BtSets {
+        cache_size: dto.cache_size,
+        reader_read_ahead: dto.reader_read_ahead,
+        preload_cache: dto.preload_cache,
+        force_encrypt: dto.force_encrypt,
+        retrackers_mode: dto.retrackers_mode,
+        trackers_list_url: dto.trackers_list_url.clone(),
+        default_trackers: dto.default_trackers.clone(),
+        torrent_disconnect_timeout: dto.torrent_disconnect_timeout,
+        enable_debug: dto.enable_debug,
+        tmdb_settings: TmdbConfig {
+            api_key: dto.tmdb_settings.api_key.clone(),
+            api_url: dto.tmdb_settings.api_url.clone(),
+            image_url: dto.tmdb_settings.image_url.clone(),
+            image_url_ru: dto.tmdb_settings.image_url_ru.clone(),
+        },
+        enable_ipv6: dto.enable_ipv6,
+        disable_tcp: dto.disable_tcp,
+        disable_utp: dto.disable_utp,
+        disable_upnp: dto.disable_upnp,
+        disable_dht: dto.disable_dht,
+        disable_pex: dto.disable_pex,
+        disable_upload: dto.disable_upload,
+        download_rate_limit: dto.download_rate_limit,
+        upload_rate_limit: dto.upload_rate_limit,
+        connections_limit: dto.connections_limit,
+        peers_listen_port: dto.peers_listen_port,
+        ssl_port: dto.ssl_port,
+        ssl_cert: dto.ssl_cert.clone(),
+        ssl_key: dto.ssl_key.clone(),
+        store_settings_in_json: dto.store_settings_in_json,
+        store_viewed_in_json: dto.store_viewed_in_json,
+        track_timecode: dto.track_timecode,
+        merge_all_m3u: dto.merge_all_m3u,
+        enable_virtual_discs: dto.enable_virtual_discs,
+        show_raw_disc_files: dto.show_raw_disc_files,
+    }
 }
 
-fn status_to_dto(t: &Torrent, st: TorrentStatus) -> TorrentStatusDto {
-    let raw_file_count = t.meta().map(|m| m.sorted_files.len()).unwrap_or(0);
-    let trackers = t
-        .spec()
-        .trackers
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+fn build_status_dto(
+    st: TorrentStatus,
+    raw_file_count: usize,
+    trackers: Vec<String>,
+) -> TorrentStatusDto {
     TorrentStatusDto {
         title: st.title,
         category: st.category,
@@ -735,6 +818,16 @@ fn status_to_dto(t: &Torrent, st: TorrentStatus) -> TorrentStatusDto {
     }
 }
 
+fn entry_to_dto(entry: TorrentListEntry) -> TorrentStatusDto {
+    build_status_dto(entry.status, entry.raw_file_count, entry.trackers)
+}
+
+fn status_to_dto(t: &Torrent, st: TorrentStatus) -> TorrentStatusDto {
+    let raw_file_count = t.meta().map(|m| m.sorted_files.len()).unwrap_or(0);
+    let trackers = t.flat_trackers();
+    build_status_dto(st, raw_file_count, trackers)
+}
+
 fn cache_state_to_dto(t: &Torrent, cs: CacheState) -> CacheStateDto {
     CacheStateDto {
         hash: cs.hash,
@@ -779,9 +872,10 @@ impl WebBackend for RealBackend {
     fn set_settings(&self, sets: BtSetsDto) -> anyhow::Result<()> {
         let prev = self.store.btsets();
         let bt_sets = dto_to_btsets(&sets);
-        self.store.set_btsets(bt_sets.clone());
+        self.store.set_btsets(bt_sets)?;
+        let normalized = self.store.btsets();
         let old_cfg = BtConfig::from_settings(&prev, &self.args, &self.config.path);
-        let new_bt_cfg = BtConfig::from_settings(&bt_sets, &self.args, &self.config.path);
+        let new_bt_cfg = BtConfig::from_settings(&normalized, &self.args, &self.config.path);
         // Apply hot fields (preload_cache, torrent_disconnect_timeout) synchronously.
         self.bt.set_hot_config(new_bt_cfg.clone());
         let bt_changed = old_cfg.cache_size != new_bt_cfg.cache_size
@@ -792,7 +886,6 @@ impl WebBackend for RealBackend {
             || old_cfg.enable_ipv6 != new_bt_cfg.enable_ipv6
             || old_cfg.disable_tcp != new_bt_cfg.disable_tcp
             || old_cfg.disable_utp != new_bt_cfg.disable_utp
-            || old_cfg.disable_upnp != new_bt_cfg.disable_upnp
             || old_cfg.disable_dht != new_bt_cfg.disable_dht
             || old_cfg.disable_pex != new_bt_cfg.disable_pex
             || old_cfg.disable_upload != new_bt_cfg.disable_upload
@@ -815,8 +908,9 @@ impl WebBackend for RealBackend {
     }
 
     fn set_default_settings(&self) -> anyhow::Result<()> {
-        let defaults = self.store.reset_default_btsets();
+        let defaults = self.store.reset_default_btsets()?;
         let new_bt_cfg = BtConfig::from_settings(&defaults, &self.args, &self.config.path);
+        self.bt.set_hot_config(new_bt_cfg.clone());
         let bt = Arc::clone(&self.bt);
         tokio::spawn(async move {
             if let Err(e) = bt.update_config(new_bt_cfg).await {
@@ -898,9 +992,9 @@ impl WebBackend for RealBackend {
 
     fn list_torrents(&self) -> Vec<TorrentStatusDto> {
         self.bt
-            .list_torrents()
+            .list_torrent_entries()
             .into_iter()
-            .map(|t| status_to_dto(&t, t.status()))
+            .map(entry_to_dto)
             .collect()
     }
 
@@ -927,12 +1021,24 @@ impl WebBackend for RealBackend {
     }
 
     fn rem_torrent(&self, hash: &str) {
-        self.disc.invalidate(hash);
+        // Persistent DiscCache + Viewed removal happens atomically inside `rem_torrent` cascade.
+        self.disc.invalidate_memory(hash);
         self.bt.rem_torrent(hash);
     }
 
     fn drop_torrent(&self, hash: &str) {
         self.bt.drop_torrent(hash);
+    }
+
+    fn wipe_torrents(&self) -> BoxFuture<'_, ()> {
+        self.disc.invalidate_all_memory();
+        let bt = Arc::clone(&self.bt);
+        Box::pin(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                bt.wipe_torrents();
+            })
+            .await;
+        })
     }
 
     fn save_torrent_to_db(&self, hash: &str) {
@@ -1209,20 +1315,20 @@ impl WebBackend for RealBackend {
         })
     }
 
-    fn set_viewed(&self, entry: ViewedEntryDto) {
+    fn set_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()> {
         self.store.set_viewed(&Viewed {
             hash: entry.hash,
             file_index: entry.file_index,
             timecode: entry.timecode,
-        });
+        })
     }
 
-    fn rem_viewed(&self, entry: ViewedEntryDto) {
+    fn rem_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()> {
         self.store.rem_viewed(&Viewed {
             hash: entry.hash,
             file_index: entry.file_index,
             timecode: entry.timecode,
-        });
+        })
     }
 
     fn list_viewed(&self, hash: &str) -> Vec<ViewedEntryDto> {
@@ -1243,17 +1349,22 @@ impl WebBackend for RealBackend {
 
     fn ffprobe_url(&self, url: &str) -> BoxFuture<'_, anyhow::Result<serde_json::Value>> {
         let url = url.to_string();
+        let sem = Arc::clone(&self.ffprobe_sem);
         Box::pin(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow::anyhow!("ffprobe semaphore closed"))?;
             let data = ffprobe::probe_url(&url).await?;
             Ok(serde_json::to_value(data)?)
         })
     }
 
     fn write_status_text(&self) -> String {
-        let list = self.bt.list_torrents();
+        let list = self.bt.list_torrent_entries();
         let mut out = format!("{VERSION}\nTorrents: {}\n", list.len());
-        for t in list {
-            let st = t.status();
+        for entry in list {
+            let st = entry.status;
             out.push_str(&format!(
                 "- {} [{}] {} (peers: {}/{}, seeders: {})\n",
                 st.hash, st.stat_string, st.title, st.active_peers, st.total_peers, st.connected_seeders

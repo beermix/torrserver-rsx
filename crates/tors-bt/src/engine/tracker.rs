@@ -356,12 +356,16 @@ impl TrackerClient {
             .ok_or_else(|| anyhow::anyhow!("UDP tracker missing host"))?;
         let port = url.port().unwrap_or(80);
 
-        let candidates: Vec<SocketAddr> = lookup_host((host, port))
-            .await
-            .with_context(|| format!("DNS lookup failed for UDP tracker {host}:{port}"))?
-            .filter(|a| self.enable_ipv6 || a.is_ipv4())
-            .take(2)
-            .collect();
+        let candidates: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(5),
+            lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS lookup timed out for UDP tracker {host}:{port}"))?
+        .with_context(|| format!("DNS lookup failed for UDP tracker {host}:{port}"))?
+        .filter(|a| self.enable_ipv6 || a.is_ipv4())
+        .take(2)
+        .collect();
         if candidates.is_empty() {
             bail!("no suitable IP for UDP tracker {host}:{port}");
         }

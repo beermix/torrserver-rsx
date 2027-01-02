@@ -85,7 +85,7 @@ async fn test_real_backend_full_api_and_clean_shutdown() {
     sets.disable_utp = true;
     sets.disable_upnp = true;
     sets.retrackers_mode = 2; // remove trackers for isolated offline test
-    store.set_btsets(sets);
+    store.set_btsets(sets).unwrap();
 
     let cfg = ServerConfig {
         path: dir.0.clone(),
@@ -367,7 +367,7 @@ async fn stream_preload_blocks_and_stat_returns_fresh_telemetry() {
     sets.disable_utp = true;
     sets.disable_upnp = true;
     sets.retrackers_mode = 2;
-    store.set_btsets(sets);
+    store.set_btsets(sets).unwrap();
 
     let cfg = ServerConfig {
         path: dir.0.clone(),
@@ -469,7 +469,7 @@ async fn torrent_disconnect_timeout_closes_idle_stream_torrent() {
     sets.disable_utp = true;
     sets.disable_upnp = true;
     sets.retrackers_mode = 2;
-    store.set_btsets(sets);
+    store.set_btsets(sets).unwrap();
 
     let cfg = ServerConfig {
         path: dir.0.clone(),
@@ -533,7 +533,7 @@ async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
     sets.disable_utp = true;
     sets.disable_upnp = true;
     sets.retrackers_mode = 2;
-    store.set_btsets(sets);
+    store.set_btsets(sets).unwrap();
 
     // Build a minimal valid synthetic BDMV torrent (00001.m2ts with 192B packets synced on 0x47)
     let mut m2ts = vec![0u8; 192 * 2500]; // 480 KB
@@ -579,7 +579,9 @@ async fn virtual_disc_preload_sets_preload_stat_and_buffers_head_tail() {
             }],
         }],
     };
-    store.set_disc_cache(&hash, &tors_disc::serialize_disc_plan(&plan).unwrap());
+    store
+        .set_disc_cache(&hash, &tors_disc::serialize_disc_plan(&plan).unwrap())
+        .unwrap();
 
     let seeder = spawn_simple_seeder(
         spec.info_hash,
@@ -718,7 +720,7 @@ async fn test_http_next_episode_prefetch_instant_switch() {
     sets.disable_utp = true;
     sets.disable_upnp = true;
     sets.retrackers_mode = 2;
-    store.set_btsets(sets);
+    store.set_btsets(sets).unwrap();
 
     let cfg = ServerConfig {
         path: dir.0.clone(),
@@ -849,6 +851,173 @@ async fn test_http_next_episode_prefetch_instant_switch() {
     assert_eq!(&s_bytes[..], &ep2[skip_start..=skip_end]);
 
     cancel.cancel();
+    backend.shutdown();
+    store.close();
+}
+
+#[tokio::test]
+async fn test_rem_torrent_cascades_viewed_and_list_preserves_lampa_file_stats() {
+    let dir = TempDir::new("cascade_and_lampa");
+    let store = SettingsStore::init(&dir.0, false).unwrap();
+    let mut sets = store.btsets();
+    sets.disable_dht = true;
+    sets.disable_utp = true;
+    sets.retrackers_mode = 2;
+    store.set_btsets(sets).unwrap();
+
+    let cfg = ServerConfig {
+        path: dir.0.clone(),
+        port: "0".into(),
+        ssl: false,
+        ..Default::default()
+    };
+    let args = ExecArgs {
+        path: dir.0.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let backend = RealBackend::start(cfg.clone(), store.clone(), args)
+        .await
+        .unwrap();
+    let app = build_router(AppState::new(cfg, backend.clone()));
+
+    let tbytes =
+        build_single_file_torrent_bytes("LampaFilm.mkv", &vec![0x55u8; 32 * 1024], 16 * 1024, None);
+    let tpath = dir.0.join("lampa.torrent");
+    std::fs::write(&tpath, &tbytes).unwrap();
+    backend.add_torrent_file(&tpath).await.unwrap();
+
+    let (_, list) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/torrents")
+                    .body(Body::from(r#"{"action":"list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let hash = list[0]["hash"].as_str().unwrap().to_string();
+
+    // Overwrite `data` with LAMPA TMDB JSON (no TorrServer.Files) and drop from memory.
+    let lampa_data = r#"{"lampa":true,"movie":{"id":12345,"title":"Lampa Film"}}"#;
+    let set_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/torrents")
+                .body(Body::from(
+                    json!({
+                        "action": "set",
+                        "hash": hash,
+                        "title": "Lampa Film",
+                        "data": lampa_data
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+
+    let drop_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/torrents")
+                .body(Body::from(format!(r#"{{"action":"drop","hash":"{hash}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drop_resp.status(), StatusCode::OK);
+
+    // Listing while torrent is DB-only (stat == 5) must preserve `name` and `file_stats`!
+    let (status, list_db) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/torrents")
+                    .body(Body::from(r#"{"action":"list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list_db[0]["stat"], 5);
+    assert_eq!(list_db[0]["name"], "LampaFilm.mkv");
+    let fstats = list_db[0]["file_stats"].as_array().unwrap();
+    assert_eq!(fstats.len(), 1);
+    assert_eq!(fstats[0]["path"], "LampaFilm.mkv");
+
+    // Mark viewed, then delete torrent -> Viewed MUST be auto-deleted!
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/viewed")
+                .body(Body::from(format!(
+                    r#"{{"action":"set","hash":"{hash}","file_index":1,"timecode":0}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, v_before) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/viewed")
+                    .body(Body::from(format!(r#"{{"action":"list","hash":"{hash}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v_before.as_array().unwrap().len(), 1);
+
+    let rem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/torrents")
+                .body(Body::from(format!(r#"{{"action":"rem","hash":"{hash}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rem_resp.status(), StatusCode::OK);
+
+    let (_, v_after) = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/viewed")
+                    .body(Body::from(r#"{"action":"list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        v_after.as_array().unwrap().is_empty(),
+        "POST /torrents rem MUST automatically remove Viewed entries"
+    );
+
     backend.shutdown();
     store.close();
 }

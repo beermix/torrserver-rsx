@@ -100,8 +100,10 @@ pub struct Piece {
     accessed: AtomicI64,
     priority: AtomicI32,
     backend: MemPiece,
-    /// Per-16KiB block received flags.
-    blocks_received: RwLock<Vec<bool>>,
+    /// Total number of 16 KiB blocks in this piece.
+    num_blocks: usize,
+    /// Lazy compact per-16KiB block bitmap (`None` when untouched, complete, or released).
+    blocks_received: RwLock<Option<Vec<u64>>>,
     notify: Arc<Notify>,
 }
 
@@ -116,7 +118,8 @@ impl Piece {
             accessed: AtomicI64::new(0),
             priority: AtomicI32::new(PiecePriority::None.as_i32()),
             backend: MemPiece::new(piece_len),
-            blocks_received: RwLock::new(vec![false; num_blocks]),
+            num_blocks,
+            blocks_received: RwLock::new(None),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -174,17 +177,20 @@ impl Piece {
             let old_size = self.size.load(Ordering::Acquire);
             self.accessed.store(now_unix(), Ordering::Release);
 
-            // Mark fully covered 16 KiB blocks as received and track exact new bytes.
-            let mut blocks = self.blocks_received.write();
+            // Mark fully covered 16 KiB blocks as received in lazy u64 bitmap and track exact new bytes.
+            let mut guard = self.blocks_received.write();
+            let words = guard.get_or_insert_with(|| vec![0u64; self.num_blocks.div_ceil(64)]);
             let start_block = off / BLOCK_SIZE;
             let end_byte = (off + n).min(self.piece_len);
             let mut added_block_bytes = 0i64;
             let mut blk = start_block;
-            while blk < blocks.len() {
+            while blk < self.num_blocks {
                 let blk_start = blk * BLOCK_SIZE;
                 let blk_end = ((blk + 1) * BLOCK_SIZE).min(self.piece_len);
-                if blk_start >= off && blk_end <= end_byte && !blocks[blk] {
-                    blocks[blk] = true;
+                let word_idx = blk / 64;
+                let bit_mask = 1u64 << (blk % 64);
+                if blk_start >= off && blk_end <= end_byte && (words[word_idx] & bit_mask) == 0 {
+                    words[word_idx] |= bit_mask;
                     added_block_bytes += (blk_end - blk_start) as i64;
                 }
                 if blk_end >= end_byte {
@@ -192,7 +198,7 @@ impl Piece {
                 }
                 blk += 1;
             }
-            drop(blocks);
+            drop(guard);
 
             let new_size = if added_block_bytes > 0 {
                 (old_size + added_block_bytes).min(self.piece_len as i64)
@@ -250,15 +256,37 @@ impl Piece {
     }
 
     pub fn all_blocks_received(&self) -> bool {
-        self.blocks_received.read().iter().all(|&b| b)
+        if self.complete.load(Ordering::Acquire) {
+            return true;
+        }
+        let guard = self.blocks_received.read();
+        let Some(words) = guard.as_ref() else {
+            return false;
+        };
+        let expected_words = self.num_blocks.div_ceil(64);
+        if words.len() < expected_words || expected_words == 0 {
+            return false;
+        }
+        let full_words = self.num_blocks / 64;
+        for &w in &words[..full_words] {
+            if w != u64::MAX {
+                return false;
+            }
+        }
+        let rem = self.num_blocks % 64;
+        if rem > 0 {
+            let mask = (1u64 << rem) - 1;
+            if (words[full_words] & mask) != mask {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn mark_complete(&self) -> i64 {
         let old_size = self.size.swap(self.piece_len as i64, Ordering::AcqRel);
         self.complete.store(true, Ordering::Release);
-        for b in self.blocks_received.write().iter_mut() {
-            *b = true;
-        }
+        *self.blocks_received.write() = None;
         self.accessed.store(now_unix(), Ordering::Release);
         self.notify.notify_waiters();
         (self.piece_len as i64 - old_size).max(0)
@@ -281,10 +309,17 @@ impl Piece {
         self.backend.release();
         let old_size = self.size.swap(0, Ordering::AcqRel);
         self.complete.store(false, Ordering::Release);
-        for b in self.blocks_received.write().iter_mut() {
-            *b = false;
-        }
+        *self.blocks_received.write() = None;
         old_size
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bitmap_allocated_bytes(&self) -> usize {
+        self.blocks_received
+            .read()
+            .as_ref()
+            .map(|v| v.capacity() * std::mem::size_of::<u64>())
+            .unwrap_or(0)
     }
 
     #[cfg(test)]

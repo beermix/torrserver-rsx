@@ -163,7 +163,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings", post(api::core::settings))
         .route("/mediabase", get(api::core::media_base))
         .route("/torrents", post(api::torrents::torrents))
-        .route("/torrent/upload", post(api::torrents::torrent_upload))
+        .route(
+            "/torrent/upload",
+            post(api::torrents::torrent_upload)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route("/cache", post(api::torrents::cache))
         .route("/viewed", post(api::viewed::viewed))
         .route("/playlistall/all.m3u", get(api::playlist::all_playlist))

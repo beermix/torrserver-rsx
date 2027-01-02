@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,42 +62,57 @@ pub fn serialize_viewed_indexes(map: &BTreeMap<i32, f64>) -> Result<Vec<u8>, ser
 }
 
 /// Records a file as viewed in `db`, storing `timecode` only when `track_timecode` is true.
-pub fn set_viewed(db: &dyn TorrServerDb, vv: &Viewed, track_timecode: bool) {
+pub fn set_viewed(db: &dyn TorrServerDb, vv: &Viewed, track_timecode: bool) -> Result<()> {
+    let hash = vv.hash.trim().to_ascii_lowercase();
+    if hash.is_empty() {
+        return Ok(());
+    }
     let val = if track_timecode { vv.timecode } else { 0.0 };
-    let existing = db.get("Viewed", &vv.hash);
+    let existing = db.get("Viewed", &hash);
     let mut m = read_viewed_indexes(existing.as_deref());
     m.insert(vv.file_index, val);
-    match serialize_viewed_indexes(&m) {
-        Ok(buf) => db.set("Viewed", &vv.hash, &buf),
-        Err(e) => tracing::warn!("Error set viewed: {e}"),
-    }
+    let buf = serialize_viewed_indexes(&m)?;
+    db.set("Viewed", &hash, &buf)
 }
 
 /// Removes a single file index (or all entries for `vv.hash` when `file_index == -1`).
-pub fn rem_viewed(db: &dyn TorrServerDb, vv: &Viewed) {
+/// When removing the last remaining file index for a hash, deletes the key completely
+/// instead of leaving an empty `{}` tombstone.
+pub fn rem_viewed(db: &dyn TorrServerDb, vv: &Viewed) -> Result<()> {
+    let hash = vv.hash.trim().to_ascii_lowercase();
+    if hash.is_empty() {
+        return Ok(());
+    }
     if vv.file_index == -1 {
-        db.rem("Viewed", &vv.hash);
-        return;
+        let _ = db.rem("Viewed", &hash)?;
+        return Ok(());
     }
-    let existing = db.get("Viewed", &vv.hash);
+    let existing = db.get("Viewed", &hash);
     let mut m = read_viewed_indexes(existing.as_deref());
-    m.remove(&vv.file_index);
-    if let Ok(buf) = serialize_viewed_indexes(&m) {
-        db.set("Viewed", &vv.hash, &buf);
+    if m.remove(&vv.file_index).is_none() {
+        return Ok(());
     }
+    if m.is_empty() {
+        let _ = db.rem("Viewed", &hash)?;
+    } else {
+        let buf = serialize_viewed_indexes(&m)?;
+        db.set("Viewed", &hash, &buf)?;
+    }
+    Ok(())
 }
 
 /// Lists viewed entries for a specific `hash`, or all hashes when `hash` is empty.
 pub fn list_viewed(db: &dyn TorrServerDb, hash: &str) -> Vec<Viewed> {
     let mut ret = Vec::new();
-    if !hash.is_empty() {
-        let buf = db.get("Viewed", hash);
+    let norm = hash.trim().to_ascii_lowercase();
+    if !norm.is_empty() {
+        let buf = db.get("Viewed", &norm);
         if let Some(bytes) = buf.as_deref()
             && !bytes.is_empty()
         {
             for (idx, tc) in read_viewed_indexes(Some(bytes)) {
                 ret.push(Viewed {
-                    hash: hash.to_string(),
+                    hash: norm.clone(),
                     file_index: idx,
                     timecode: tc,
                 });
@@ -110,9 +126,10 @@ pub fn list_viewed(db: &dyn TorrServerDb, hash: &str) -> Vec<Viewed> {
         if let Some(bytes) = buf.as_deref()
             && !bytes.is_empty()
         {
+            let norm_key = key.to_ascii_lowercase();
             for (idx, tc) in read_viewed_indexes(Some(bytes)) {
                 ret.push(Viewed {
-                    hash: key.clone(),
+                    hash: norm_key.clone(),
                     file_index: idx,
                     timecode: tc,
                 });

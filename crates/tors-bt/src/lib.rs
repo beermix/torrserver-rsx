@@ -15,11 +15,11 @@ pub use cache::{
 pub use config::{
     BtConfig, DEFAULT_HALF_OPEN_CONNS_PER_TORRENT, DEFAULT_TOTAL_HALF_OPEN_CONNS, DiscResolver,
     InMemoryTorrentStore, ProxyConfig, ProxyMode, ProxyScheme, SettingsTorrentStore,
-    TorrentDbRecord, TorrentStore,
+    TorrentDbRecord, TorrentMetaRecord, TorrentStore,
 };
 pub use engine::{
     AnnounceEvent, AnnounceParams, AnnounceResponse, BtServer, PreloadGuard, StreamGuard, Torrent,
-    TorrentManager, TrackerClient, active_streams,
+    TorrentListEntry, TorrentManager, TrackerClient, active_streams,
 };
 pub use link::{
     InfoHash, TorrentFileInfo, TorrentMetaInfo, TorrentSpec, build_single_file_torrent_bytes,

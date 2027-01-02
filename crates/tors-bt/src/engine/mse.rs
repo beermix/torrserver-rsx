@@ -198,6 +198,14 @@ impl Rc4 {
             *b ^= k;
         }
     }
+
+    pub fn advance(&mut self, len: usize) {
+        for _ in 0..len {
+            self.i = self.i.wrapping_add(1);
+            self.j = self.j.wrapping_add(self.s[self.i as usize]);
+            self.s.swap(self.i as usize, self.j as usize);
+        }
+    }
 }
 
 fn sha1_concat(parts: &[&[u8]]) -> [u8; 20] {
@@ -289,8 +297,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MseStream<S> {
             probe.apply(&mut this.write_buf);
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf[..n]) {
                 Poll::Ready(Ok(written)) => {
-                    let mut dummy = vec![0u8; written];
-                    enc.apply(&mut dummy);
+                    if written == n {
+                        *enc = probe;
+                    } else {
+                        enc.advance(written);
+                    }
                     Poll::Ready(Ok(written))
                 }
                 other => other,
@@ -884,5 +895,19 @@ mod tests {
             server_mse.read_exact(&mut got_post).await.unwrap();
             assert_eq!(&got_post, b"post-ia-msg");
         }
+    }
+
+    #[test]
+    fn rc4_advance_matches_apply_state() {
+        let mut a = Rc4::new(b"test-key-123");
+        let mut b = Rc4::new(b"test-key-123");
+        let mut buf = vec![0x42u8; 137];
+        a.apply(&mut buf);
+        b.advance(137);
+        let mut tail_a = *b"hello-world-payload";
+        let mut tail_b = *b"hello-world-payload";
+        a.apply(&mut tail_a);
+        b.apply(&mut tail_b);
+        assert_eq!(tail_a, tail_b);
     }
 }

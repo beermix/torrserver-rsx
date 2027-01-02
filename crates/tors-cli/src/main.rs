@@ -198,8 +198,9 @@ async fn main() -> Result<()> {
         );
     }
 
-    // DNS diagnostic matching Go dnsResolve()
-    dns::dns_resolve_check().await;
+    // DNS diagnostic matching Go dnsResolve() — run asynchronously so cold boot without WAN/DNS
+    // does not delay binding HTTP/HTTPS ports by the 5s lookup timeout.
+    tokio::spawn(dns::dns_resolve_check());
 
     // Initialize SettingsStore
     let store = SettingsStore::init(&args.path, args.rdb)?;
@@ -236,7 +237,9 @@ async fn main() -> Result<()> {
         } else {
             if let Ok(p) = args.ssl_port.parse::<i32>() {
                 sets.ssl_port = p;
-                store.set_btsets(sets.clone());
+                if let Err(e) = store.set_btsets(sets.clone()) {
+                    tracing::warn!("failed to persist ssl_port: {e}");
+                }
             }
             tracing::info!(
                 "HTTPS port {} (from --sslport, saved to settings)",
@@ -247,7 +250,9 @@ async fn main() -> Result<()> {
         if !args.ssl_cert.is_empty() && !args.ssl_key.is_empty() {
             sets.ssl_cert = args.ssl_cert.clone();
             sets.ssl_key = args.ssl_key.clone();
-            store.set_btsets(sets);
+            if let Err(e) = store.set_btsets(sets) {
+                tracing::warn!("failed to persist ssl_cert/ssl_key: {e}");
+            }
         }
 
         tracing::info!("Check web ssl port {}", args.ssl_port);
@@ -279,13 +284,46 @@ async fn main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Handle Ctrl+C unless --dontkill
+    // Handle Ctrl+C and SIGTERM (for procd/systemd graceful shutdown) unless --dontkill
     let dont_kill = args.dont_kill;
     let tx_sig = shutdown_tx.clone();
     tokio::spawn(async move {
-        if !dont_kill && tokio::signal::ctrl_c().await.is_ok() {
-            tracing::info!("Shutdown signal received");
-            let _ = tx_sig.send(true);
+        if dont_kill {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if res.is_ok() {
+                                tracing::info!("Shutdown signal received (SIGINT)");
+                                let _ = tx_sig.send(true);
+                            }
+                        }
+                        _ = sigterm.recv() => {
+                            tracing::info!("Shutdown signal received (SIGTERM)");
+                            let _ = tx_sig.send(true);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("failed to install SIGTERM handler: {e}");
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        tracing::info!("Shutdown signal received (SIGINT)");
+                        let _ = tx_sig.send(true);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tracing::info!("Shutdown signal received");
+                let _ = tx_sig.send(true);
+            }
         }
     });
 
@@ -316,7 +354,11 @@ async fn main() -> Result<()> {
 
     let result = tors_web::run_server_with_backend(config, backend.clone(), shutdown_rx).await;
     backend.shutdown();
-    store.close();
+    let store_close = store.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        store_close.close();
+    })
+    .await;
     log_handles.close();
     result
 }

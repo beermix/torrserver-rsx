@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Result;
 use parking_lot::RwLock;
 
 use crate::torrserver_db::TorrServerDb;
@@ -45,6 +46,21 @@ impl XPathDbRouter {
         Self::register_locked(&mut inner, db, xpath)
     }
 
+    /// Replaces an existing route (or registers it if absent) for live backend switching.
+    pub fn replace_route(&self, db: Arc<dyn TorrServerDb>, xpath: &str) {
+        let mut inner = self.inner.write();
+        let route = Self::normalize_route(xpath);
+        if !inner.dbs.iter().any(|existing| Arc::ptr_eq(existing, &db)) {
+            inner.dbs.push(db.clone());
+        }
+        let is_new = !inner.route_to_db.contains_key(&route);
+        inner.route_to_db.insert(route.clone(), db);
+        if is_new {
+            inner.routes.push(route);
+            inner.routes.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        }
+    }
+
     fn register_locked(
         inner: &mut RouterInner,
         db: Arc<dyn TorrServerDb>,
@@ -65,7 +81,7 @@ impl XPathDbRouter {
 
         inner.route_to_db.insert(route.clone(), db);
         inner.routes.push(route);
-        inner.routes.sort_by(|a, b| b.len().cmp(&a.len()));
+        inner.routes.sort_by_key(|b| std::cmp::Reverse(b.len()));
         Ok(())
     }
 
@@ -105,10 +121,18 @@ impl TorrServerDb for XPathDbRouter {
         self.db_for_xpath(xpath)?.get(xpath, name)
     }
 
-    fn set(&self, xpath: &str, name: &str, value: &[u8]) {
+    fn set(&self, xpath: &str, name: &str, value: &[u8]) -> Result<()> {
         if let Some(db) = self.db_for_xpath(xpath) {
-            db.set(xpath, name, value);
+            db.set(xpath, name, value)?;
         }
+        Ok(())
+    }
+
+    fn set_many(&self, xpath: &str, entries: &[(&str, &[u8])]) -> Result<()> {
+        if let Some(db) = self.db_for_xpath(xpath) {
+            db.set_many(xpath, entries)?;
+        }
+        Ok(())
     }
 
     fn list(&self, xpath: &str) -> Vec<String> {
@@ -117,15 +141,26 @@ impl TorrServerDb for XPathDbRouter {
             .unwrap_or_default()
     }
 
-    fn rem(&self, xpath: &str, name: &str) {
+    fn rem(&self, xpath: &str, name: &str) -> Result<bool> {
         if let Some(db) = self.db_for_xpath(xpath) {
-            db.rem(xpath, name);
+            db.rem(xpath, name)
+        } else {
+            Ok(false)
         }
     }
 
-    fn clear(&self, xpath: &str) {
+    fn rem_many(&self, xpath: &str, names: &[&str]) -> Result<usize> {
         if let Some(db) = self.db_for_xpath(xpath) {
-            db.clear(xpath);
+            db.rem_many(xpath, names)
+        } else {
+            Ok(0)
         }
+    }
+
+    fn clear(&self, xpath: &str) -> Result<()> {
+        if let Some(db) = self.db_for_xpath(xpath) {
+            db.clear(xpath)?;
+        }
+        Ok(())
     }
 }

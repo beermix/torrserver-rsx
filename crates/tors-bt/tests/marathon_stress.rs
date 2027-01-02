@@ -143,7 +143,7 @@ struct LoopbackSeeder {
 impl LoopbackSeeder {
     async fn start(
         info_hash: InfoHash,
-        info_bytes: Vec<u8>,
+        info_bytes: impl Into<Arc<[u8]>>,
         payload: Arc<Vec<u8>>,
         piece_length: usize,
     ) -> Self {
@@ -156,7 +156,7 @@ impl LoopbackSeeder {
         let c_loop = cancel.clone();
         let conns = Arc::clone(&connections);
         let served = Arc::clone(&blocks_served);
-        let info_bytes = Arc::new(info_bytes);
+        let info_bytes: Arc<[u8]> = info_bytes.into();
 
         tokio::spawn(async move {
             loop {
@@ -210,7 +210,7 @@ async fn send_bt_msg(stream: &mut TcpStream, msg_id: u8, payload: &[u8]) -> std:
 async fn serve_peer(
     mut stream: TcpStream,
     info_hash: InfoHash,
-    info_bytes: Arc<Vec<u8>>,
+    info_bytes: Arc<[u8]>,
     payload: Arc<Vec<u8>>,
     piece_length: usize,
     cancel: CancellationToken,
@@ -583,7 +583,7 @@ async fn stress_db_reactivation_after_disconnect_timeout() {
 
     let seeder = LoopbackSeeder::start(
         parsed.info_hash,
-        info_bytes.clone(),
+        info_bytes.to_vec(),
         Arc::clone(&payload),
         piece_len,
     )
@@ -602,6 +602,7 @@ async fn stress_db_reactivation_after_disconnect_timeout() {
         data: "{\"imdb\":\"tt0001\"}".to_string(),
         timestamp: 1234567890,
         size: payload.len() as i64,
+        ..Default::default()
     });
 
     let cfg = make_test_config("db_timeout", 4 << 20, 1);

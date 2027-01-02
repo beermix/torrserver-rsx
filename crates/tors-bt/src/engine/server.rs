@@ -27,7 +27,7 @@ use crate::engine::peer::PeerStream;
 use crate::engine::torrent::{EngineShared, Torrent};
 use crate::engine::tracker::TrackerClient;
 use crate::link::{InfoHash, TorrentSpec};
-use crate::state::CacheState;
+use crate::state::{CacheState, TorrentStat, TorrentStatus};
 use crate::utils::{
     IpBlocklist, TokenBucket, TrackersManager, check_img_url, get_trackers_from_file,
     peer_id_random,
@@ -55,6 +55,16 @@ pub struct BtServer {
     trackers_mgr: Arc<TrackersManager>,
     torrents: Arc<DashMap<InfoHash, Arc<Torrent>>>,
     runtime: RwLock<Option<RuntimeState>>,
+    update_lock: tokio::sync::Mutex<()>,
+}
+
+/// Fast-path status entry returned by `BtServer::list_torrent_entries` without instantiating
+/// inactive `Torrent` handles or parsing bencoded `info_bytes`.
+#[derive(Debug, Clone)]
+pub struct TorrentListEntry {
+    pub status: TorrentStatus,
+    pub raw_file_count: usize,
+    pub trackers: Vec<String>,
 }
 
 /// Alias for `BtServer`.
@@ -80,6 +90,7 @@ impl BtServer {
             trackers_mgr,
             torrents: Arc::new(DashMap::new()),
             runtime: RwLock::new(None),
+            update_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -357,16 +368,24 @@ impl BtServer {
     pub fn set_hot_config(&self, mut new_config: BtConfig) {
         new_config.clamp();
         let timeout = new_config.torrent_disconnect_timeout;
+        let rah = new_config.reader_read_ahead;
         *self.config.write() = new_config;
         if let Some(rt) = self.runtime.read().as_ref() {
             rt.shared
                 .disconnect_timeout_secs
                 .store(timeout, Ordering::Relaxed);
         }
+        for entry in self.torrents.iter() {
+            if let Some(c) = entry.value().cache() {
+                c.set_reader_read_ahead(rah);
+            }
+        }
     }
 
     /// Reconfigures settings, drops all active torrents, and reconnects cleanly.
+    /// Serialized by `update_lock` so rapid concurrent settings updates cannot race on port binds.
     pub async fn update_config(self: &Arc<Self>, mut new_config: BtConfig) -> Result<()> {
+        let _guard = self.update_lock.lock().await;
         new_config.clamp();
         let proxy_for_list = new_config
             .proxy
@@ -458,11 +477,12 @@ impl BtServer {
             .map(|r| Arc::clone(&r.shared))
             .ok_or_else(|| anyhow::anyhow!("BT client not connected"))?;
 
-        let db_rec = self.store.get_torrent(spec.info_hash);
+        let db_meta = self.store.get_torrent_meta(spec.info_hash);
         if spec.info_bytes.is_none()
-            && let Some(ref db) = db_rec
+            && db_meta.is_some()
+            && let Some(db) = self.store.get_torrent(spec.info_hash)
         {
-            spec.info_bytes = db.info_bytes.clone();
+            spec.info_bytes = db.info_bytes;
         }
 
         let (torr, _) = self.get_or_insert_active(spec, shared, None)?;
@@ -473,7 +493,7 @@ impl BtServer {
         let new_title = if !title.is_empty() {
             Some(title.to_string())
         } else if cur_status.title.is_empty() {
-            db_rec
+            db_meta
                 .as_ref()
                 .filter(|db| !db.title.is_empty())
                 .map(|db| db.title.clone())
@@ -483,21 +503,21 @@ impl BtServer {
         let new_cat = if !category.is_empty() {
             Some(category.to_string())
         } else if cur_status.category.is_empty() {
-            db_rec.as_ref().map(|d| d.category.clone())
+            db_meta.as_ref().map(|d| d.category.clone())
         } else {
             None
         };
         let new_poster = if !poster.is_empty() {
             Some(poster.to_string())
         } else if cur_status.poster.is_empty() {
-            db_rec.as_ref().map(|d| d.poster.clone())
+            db_meta.as_ref().map(|d| d.poster.clone())
         } else {
             None
         };
         let new_data = if !data.is_empty() {
             Some(data.to_string())
         } else if cur_status.data.is_empty() {
-            db_rec.as_ref().map(|d| d.data.clone())
+            db_meta.as_ref().map(|d| d.data.clone())
         } else {
             None
         };
@@ -562,7 +582,8 @@ impl BtServer {
         Some(active)
     }
 
-    /// Updates torrent metadata both in memory and in persistent DB.
+    /// Updates torrent metadata both in memory and in persistent DB (updates only `torrents_meta`,
+    /// never reading or rewriting cold `torrents_info`).
     pub fn set_torrent(
         &self,
         hash_str: &str,
@@ -573,12 +594,13 @@ impl BtServer {
     ) -> Option<Arc<Torrent>> {
         let hash = InfoHash::from_hex_or_base32(hash_str)?;
         let active = self.torrents.get(&hash).map(|e| Arc::clone(e.value()));
-        let mut db_rec = self.store.get_torrent(hash);
+        let mut db_meta = self.store.get_torrent_meta(hash);
 
         let resolved_title = if title.is_empty() {
             active
                 .as_ref()
                 .and_then(|t| t.meta().map(|m| m.name.clone()))
+                .or_else(|| db_meta.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty()))
                 .unwrap_or_default()
         } else {
             title.to_string()
@@ -597,17 +619,35 @@ impl BtServer {
             );
         }
 
-        if let Some(ref mut db) = db_rec {
+        if let Some(ref mut db) = db_meta {
             db.title = resolved_title;
             db.poster = poster.to_string();
             db.category = category.to_string();
             if !data.is_empty() {
                 db.data = data.to_string();
             }
-            self.store.save_torrent(db.clone());
+            self.store.update_torrent_meta(db.clone());
         }
 
-        active.or_else(|| db_rec.as_ref().map(Torrent::from_db_record))
+        active.or_else(|| {
+            db_meta.map(|m| {
+                let rec = TorrentDbRecord {
+                    info_hash: m.info_hash,
+                    trackers: m.trackers,
+                    info_bytes: None,
+                    display_name: m.display_name,
+                    name: m.name,
+                    title: m.title,
+                    category: m.category,
+                    poster: m.poster,
+                    data: m.data,
+                    timestamp: m.timestamp,
+                    size: m.size,
+                    file_stats: m.file_stats,
+                };
+                Torrent::from_db_record(&rec)
+            })
+        })
     }
 
     /// Drops a torrent from memory (keeps DB entry intact).
@@ -644,16 +684,125 @@ impl BtServer {
         closed
     }
 
+    /// Closes all active torrents and removes all persisted torrents in a single batch.
+    pub fn wipe_torrents(&self) -> usize {
+        if self.config.read().read_only {
+            return 0;
+        }
+        let active: Vec<Arc<Torrent>> = self
+            .torrents
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect();
+        for t in active {
+            t.close();
+        }
+        self.store.wipe_torrents()
+    }
+
+    /// Fast hot-path listing directly from active `self.torrents` + lightweight `torrents_meta`
+    /// RAM index — zero `Torrent::from_db_record()` allocations, zero `info_bytes` reads, zero
+    /// SHA-1/bencode parsing, and single `status()` call per active torrent.
+    pub fn list_torrent_entries(&self) -> Vec<TorrentListEntry> {
+        let (enable_virtual_discs, show_raw_disc_files) = {
+            let cfg = self.config.read();
+            (cfg.enable_virtual_discs, cfg.show_raw_disc_files)
+        };
+        let disc_resolver = self.disc_resolver.read().clone();
+
+        let mut entries: HashMap<InfoHash, TorrentListEntry> = HashMap::new();
+
+        for active in self.torrents.iter() {
+            let hash = *active.key();
+            let t = active.value();
+            if t.is_closed() {
+                continue;
+            }
+            let status = t.status();
+            let raw_file_count = t.meta().map(|m| m.sorted_files.len()).unwrap_or(0);
+            let trackers = t.flat_trackers();
+            entries.insert(
+                hash,
+                TorrentListEntry {
+                    status,
+                    raw_file_count,
+                    trackers,
+                },
+            );
+        }
+
+        for meta in self.store.list_torrent_metas() {
+            entries.entry(meta.info_hash).or_insert_with(|| {
+                let hash_hex = meta.info_hash.to_hex();
+                let raw_file_count = meta.file_stats.len();
+                let file_stats = if enable_virtual_discs
+                    && let Some(ref resolver) = disc_resolver
+                    && !meta.file_stats.is_empty()
+                {
+                    resolver
+                        .cached_file_stats(&hash_hex, &meta.file_stats, show_raw_disc_files)
+                        .unwrap_or(meta.file_stats)
+                } else {
+                    meta.file_stats
+                };
+                let trackers = meta.trackers.into_iter().flatten().collect();
+                let status = TorrentStatus {
+                    title: meta.title,
+                    category: meta.category,
+                    poster: meta.poster,
+                    data: meta.data,
+                    timestamp: meta.timestamp,
+                    name: meta.name,
+                    hash: hash_hex,
+                    stat: TorrentStat::TorrentInDb,
+                    stat_string: TorrentStat::TorrentInDb.to_string(),
+                    torrent_size: meta.size,
+                    file_stats,
+                    ..Default::default()
+                };
+                TorrentListEntry {
+                    status,
+                    raw_file_count,
+                    trackers,
+                }
+            });
+        }
+
+        let mut list: Vec<TorrentListEntry> = entries.into_values().collect();
+        list.sort_unstable_by(|a, b| {
+            b.status
+                .timestamp
+                .cmp(&a.status.timestamp)
+                .then_with(|| b.status.title.cmp(&a.status.title))
+        });
+        list
+    }
+
     /// Lists all active + DB torrents, sorted by `timestamp` descending then `title` descending.
+    /// Prefer `list_torrent_entries()` on HTTP/API hot paths.
     pub fn list_torrents(&self) -> Vec<Arc<Torrent>> {
         let mut merged: HashMap<InfoHash, Arc<Torrent>> = HashMap::new();
         for entry in self.torrents.iter() {
             merged.insert(*entry.key(), Arc::clone(entry.value()));
         }
-        for db_rec in self.store.list_torrents() {
-            merged
-                .entry(db_rec.info_hash)
-                .or_insert_with(|| Torrent::from_db_record(&db_rec));
+        for meta in self.store.list_torrent_metas() {
+            merged.entry(meta.info_hash).or_insert_with(|| {
+                let rec = TorrentDbRecord {
+                    info_hash: meta.info_hash,
+                    trackers: meta.trackers,
+                    info_bytes: None,
+                    display_name: meta.display_name,
+                    name: meta.name,
+                    title: meta.title,
+                    category: meta.category,
+                    poster: meta.poster,
+                    data: meta.data,
+                    timestamp: meta.timestamp,
+                    size: meta.size,
+                    file_stats: meta.file_stats,
+                };
+                Torrent::from_db_record(&rec)
+            });
         }
 
         let mut keyed: Vec<(i64, String, Arc<Torrent>)> = merged
@@ -667,18 +816,18 @@ impl BtServer {
         keyed.into_iter().map(|(_, _, t)| t).collect()
     }
 
-    /// Persists a torrent record to `TorrentStore` (validating poster URL when changed).
+    /// Persists a torrent record to `TorrentStore` (validating poster URL when changed),
+    /// storing canonical raw `name` + `file_stats` and offloading disk I/O to `spawn_blocking`.
     pub async fn save_torrent_to_db(&self, torr: &Torrent) {
         if self.config.read().read_only {
             return;
         }
         let st = torr.status();
-        let spec = torr.spec();
         let mut poster = st.poster.clone();
         if !poster.is_empty() {
             let existing = self
                 .store
-                .get_torrent(torr.hash())
+                .get_torrent_meta(torr.hash())
                 .map(|r| r.poster)
                 .unwrap_or_default();
             if existing != poster {
@@ -688,6 +837,13 @@ impl BtServer {
                 }
             }
         }
+
+        let raw_files = torr.raw_file_stats_vec();
+        let canonical_files = if !raw_files.is_empty() {
+            raw_files
+        } else {
+            st.file_stats.clone()
+        };
 
         let data = if st.data.is_empty() {
             serde_json::json!({
@@ -702,9 +858,10 @@ impl BtServer {
 
         let record = TorrentDbRecord {
             info_hash: torr.hash(),
-            trackers: spec.trackers,
-            info_bytes: spec.info_bytes,
-            display_name: spec.display_name,
+            trackers: torr.trackers(),
+            info_bytes: torr.info_bytes(),
+            display_name: torr.display_name(),
+            name: st.name,
             title: st.title,
             category: st.category,
             poster,
@@ -715,8 +872,14 @@ impl BtServer {
             } else {
                 torr.length()
             },
+            file_stats: canonical_files,
         };
-        self.store.save_torrent(record);
+
+        let store = Arc::clone(&self.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            store.save_torrent(record);
+        })
+        .await;
     }
 
     /// Runs preload on `torr` for `file_id` using configured `cache_size * preload_cache / 100`.

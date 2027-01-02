@@ -69,12 +69,32 @@ struct PieceDownloadState {
     verifying: bool,
     generation: u64,
     first_block: usize,
+    num_blocks: usize,
     received_blocks: usize,
     contributors: HashSet<u64>,
     exclusive_peer: Option<u64>,
     exclusive_last_progress: Option<Instant>,
     exclusive_since: Option<Instant>,
+    /// Lazily allocated only while a piece is actively downloading (0 bytes when idle/complete).
     blocks: Vec<BlockState>,
+}
+
+impl PieceDownloadState {
+    fn ensure_blocks(&mut self) -> &mut [BlockState] {
+        if self.blocks.is_empty() && self.num_blocks > 0 {
+            let init = if self.complete {
+                BlockState::Received
+            } else {
+                BlockState::Missing
+            };
+            self.blocks = vec![init; self.num_blocks];
+        }
+        &mut self.blocks
+    }
+
+    fn reset_blocks_and_free(&mut self) {
+        self.blocks = Vec::new();
+    }
 }
 
 struct SchedulerState {
@@ -154,23 +174,19 @@ impl PieceScheduler {
             let p_len = meta.piece_len(id);
             let num_blocks = p_len.div_ceil(BLOCK_SIZE).max(1);
             let complete = cache.is_piece_complete(id);
-            let initial_block = if complete {
-                BlockState::Received
-            } else {
-                BlockState::Missing
-            };
             pieces.push(PieceDownloadState {
                 priority: PiecePriority::None,
                 complete,
                 verifying: false,
                 generation: 0,
                 first_block: 0,
+                num_blocks,
                 received_blocks: if complete { num_blocks } else { 0 },
                 contributors: HashSet::new(),
                 exclusive_peer: None,
                 exclusive_last_progress: None,
                 exclusive_since: None,
-                blocks: vec![initial_block; num_blocks],
+                blocks: Vec::new(),
             });
         }
 
@@ -309,7 +325,7 @@ impl PieceScheduler {
                 p.priority = prio;
 
                 if prio == PiecePriority::Now {
-                    let max_blk = p.blocks.len().saturating_sub(1);
+                    let max_blk = p.num_blocks.saturating_sub(1);
                     p.first_block = start_block.min(max_blk);
                     if !p.complete && (prio > old_prio || p.first_block != old_first) {
                         wake = true;
@@ -322,6 +338,9 @@ impl PieceScheduler {
                                 *b = BlockState::Missing;
                                 wake = true;
                             }
+                        }
+                        if p.received_blocks == 0 {
+                            p.reset_blocks_and_free();
                         }
                     }
                     if old_prio != PiecePriority::None {
@@ -353,9 +372,7 @@ impl PieceScheduler {
             p.exclusive_peer = None;
             p.exclusive_last_progress = None;
             p.exclusive_since = None;
-            for b in &mut p.blocks {
-                *b = BlockState::Missing;
-            }
+            p.reset_blocks_and_free();
             st.sync_active_piece(piece_id);
             drop(st);
             self.bump_work();
@@ -546,9 +563,7 @@ impl PieceScheduler {
                                     p_state.exclusive_last_progress = None;
                                     p_state.exclusive_since = None;
                                     p_state.contributors.clear();
-                                    for b in &mut p_state.blocks {
-                                        *b = BlockState::Missing;
-                                    }
+                                    p_state.reset_blocks_and_free();
                                     to_clear.push(piece_idx);
                                 }
                                 continue;
@@ -562,9 +577,7 @@ impl PieceScheduler {
                                 p_state.verifying = true;
                                 p_state.received_blocks = 0;
                                 p_state.contributors.clear();
-                                for b in &mut p_state.blocks {
-                                    *b = BlockState::Missing;
-                                }
+                                p_state.reset_blocks_and_free();
                                 to_clear.push(piece_idx);
                                 continue;
                             }
@@ -579,14 +592,15 @@ impl PieceScheduler {
                     } else {
                         self.request_timeout
                     };
-                    let num_blocks = p_state.blocks.len();
+                    let num_blocks = p_state.num_blocks;
                     let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
+                    let blocks = p_state.ensure_blocks();
                     for step in 0..num_blocks {
                         if picked.len() >= max_requests {
                             break;
                         }
                         let blk_idx = (start_blk + step) % num_blocks;
-                        let bstate = &mut p_state.blocks[blk_idx];
+                        let bstate = &mut blocks[blk_idx];
                         let can_assign = match *bstate {
                             BlockState::Missing => true,
                             BlockState::InFlight {
@@ -639,10 +653,14 @@ impl PieceScheduler {
                     }
                     let p_len = self.meta.piece_len(piece_idx);
                     let p_state = &mut st.pieces[piece_idx];
-                    if p_state.complete || p_state.verifying || p_state.exclusive_peer.is_some() {
+                    if p_state.complete
+                        || p_state.verifying
+                        || p_state.exclusive_peer.is_some()
+                        || p_state.blocks.is_empty()
+                    {
                         continue;
                     }
-                    let remaining_blocks = p_state.blocks.len().saturating_sub(p_state.received_blocks);
+                    let remaining_blocks = p_state.num_blocks.saturating_sub(p_state.received_blocks);
                     let in_endgame_tail = remaining_blocks <= NOW_ENDGAME_REMAINING_BLOCKS;
                     let num_blocks = p_state.blocks.len();
                     let start_blk = p_state.first_block.min(num_blocks.saturating_sub(1));
@@ -716,7 +734,11 @@ impl PieceScheduler {
                     }
                     let p_len = self.meta.piece_len(piece_idx);
                     let p_state = &mut st.pieces[piece_idx];
-                    if p_state.complete || p_state.verifying || p_state.exclusive_peer.is_some() {
+                    if p_state.complete
+                        || p_state.verifying
+                        || p_state.exclusive_peer.is_some()
+                        || p_state.blocks.is_empty()
+                    {
                         continue;
                     }
                     let num_blocks = p_state.blocks.len();
@@ -792,9 +814,7 @@ impl PieceScheduler {
                         p.verifying = true;
                         p.received_blocks = 0;
                         p.contributors.clear();
-                        for b in &mut p.blocks {
-                            *b = BlockState::Missing;
-                        }
+                        p.reset_blocks_and_free();
                         to_clear.push(pid);
                         continue;
                     }
@@ -920,7 +940,8 @@ impl PieceScheduler {
                 .bytes_read_useful_data
                 .fetch_add(data.len() as i64, Ordering::Relaxed);
             self.stats.chunks_read_useful.fetch_add(1, Ordering::Relaxed);
-            if let Some(slot) = p.blocks.get_mut(block_idx)
+            let blocks = p.ensure_blocks();
+            if let Some(slot) = blocks.get_mut(block_idx)
                 && *slot != BlockState::Received
             {
                 *slot = BlockState::Received;
@@ -930,7 +951,7 @@ impl PieceScheduler {
             if p.exclusive_peer == Some(peer_id) {
                 p.exclusive_last_progress = Some(Instant::now());
             }
-            if !p.complete && !p.verifying && p.received_blocks == p.blocks.len() {
+            if !p.complete && !p.verifying && p.received_blocks == p.num_blocks {
                 p.verifying = true;
                 st.sync_active_piece(idx);
                 true
@@ -960,6 +981,7 @@ impl PieceScheduler {
                     p.exclusive_last_progress = None;
                     p.exclusive_since = None;
                     p.contributors.clear();
+                    p.reset_blocks_and_free();
                 }
                 st.sync_active_piece(idx);
             }
@@ -1021,9 +1043,7 @@ impl PieceScheduler {
                 p.exclusive_peer = None;
                 p.exclusive_last_progress = None;
                 p.exclusive_since = None;
-                for b in &mut p.blocks {
-                    *b = BlockState::Missing;
-                }
+                p.reset_blocks_and_free();
                 let out = p.contributors.drain().collect();
                 st.sync_active_piece(idx);
                 out
@@ -1471,5 +1491,79 @@ mod tests {
         assert!(stale.contains(&(r_done, false)));
         assert!(stale.contains(&(r_timeout, true)));
         assert_eq!(sched.state.lock().pieces[1].blocks[0], BlockState::Missing);
+    }
+
+    #[test]
+    fn lazy_scheduler_blocks_zero_upfront_and_freed_on_complete_or_evict() {
+        let piece_len = 2 * BLOCK_SIZE;
+        let payload = vec![0x77u8; piece_len * 8];
+        let tbytes =
+            build_single_file_torrent_bytes("lazy_blocks.mkv", &payload, piece_len as u32, None);
+        let spec = parse_from_bytes(&tbytes).unwrap();
+        let meta = Arc::new(
+            TorrentMetaInfo::from_info_bytes(spec.info_bytes.unwrap(), Some(spec.info_hash))
+                .unwrap(),
+        );
+        let cfg = BtConfig::default();
+        let cache = Cache::new(spec.info_hash, piece_len as u64, payload.len() as u64, &cfg);
+        let stats = Arc::new(TorrentStats::default());
+        let sched = PieceScheduler::new(meta, cache, stats);
+
+        // Zero upfront BlockState allocation for all pieces.
+        {
+            let st = sched.state.lock();
+            assert!(st.pieces.iter().all(|p| p.blocks.capacity() == 0));
+        }
+
+        // Prioritizing alone does not allocate; pick_blocks allocates only for the picked piece.
+        sched.set_piece_priority(2, PiecePriority::Now);
+        {
+            let st = sched.state.lock();
+            assert!(st.pieces.iter().all(|p| p.blocks.capacity() == 0));
+        }
+        let has_all = vec![true; 8];
+        let picked = sched.pick_blocks(1, &has_all, &HashMap::new(), 4);
+        assert_eq!(picked.len(), 2);
+        {
+            let st = sched.state.lock();
+            assert!(st.pieces[2].blocks.capacity() > 0);
+            for (i, p) in st.pieces.iter().enumerate() {
+                if i != 2 {
+                    assert_eq!(p.blocks.capacity(), 0);
+                }
+            }
+        }
+
+        // Completing SHA-1 verification frees `blocks` back to 0 capacity.
+        assert_eq!(
+            sched.on_block_received(1, 2, 0, &payload[..BLOCK_SIZE]),
+            None
+        );
+        assert_eq!(
+            sched.on_block_received(1, 2, BLOCK_SIZE as u32, &payload[BLOCK_SIZE..piece_len]),
+            Some(2)
+        );
+        {
+            let st = sched.state.lock();
+            assert_eq!(st.pieces[2].blocks.capacity(), 0);
+            assert!(st.pieces[2].complete);
+        }
+
+        // Eviction keeps `blocks` freed.
+        sched.on_piece_evicted(2);
+        {
+            let st = sched.state.lock();
+            assert_eq!(st.pieces[2].blocks.capacity(), 0);
+            assert!(!st.pieces[2].complete);
+        }
+
+        // Deprioritizing a piece with 0 received blocks also frees `blocks`.
+        sched.set_piece_priority(2, PiecePriority::None);
+        sched.set_piece_priority(4, PiecePriority::Next);
+        let picked4 = sched.pick_blocks(1, &has_all, &HashMap::new(), 1);
+        assert_eq!(picked4[0].piece, 4);
+        assert!(sched.state.lock().pieces[4].blocks.capacity() > 0);
+        sched.set_piece_priority(4, PiecePriority::None);
+        assert_eq!(sched.state.lock().pieces[4].blocks.capacity(), 0);
     }
 }

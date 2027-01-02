@@ -628,6 +628,37 @@ pub fn tool_definitions() -> Value {
     ])
 }
 
+/// Handles a raw JSON-RPC 2.0 request body for `/mcp`, returning `(status, Option<json_body>)`.
+/// Returns `400`/`-32700` on invalid JSON and `202 Accepted` (`None`) on notifications without `id`.
+pub async fn handle_jsonrpc_bytes(
+    backend: &dyn McpBackend,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> (StatusCode, Option<Value>) {
+    let req: JsonRpcRequest = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::OK,
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": e.to_string() }
+                })),
+            );
+        }
+    };
+    let base = base_url_from_headers(
+        headers,
+        backend.default_scheme(),
+        &backend.fallback_base_url(),
+    );
+    match dispatch_jsonrpc(backend, req, &base).await {
+        Some(resp) => (StatusCode::OK, Some(resp)),
+        None => (StatusCode::ACCEPTED, None),
+    }
+}
+
 /// Builds an axum [`Router`] mounting the MCP JSON-RPC endpoint at `/mcp`.
 pub fn mcp_router(backend: Arc<dyn McpBackend>) -> Router {
     Router::new()

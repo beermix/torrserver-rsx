@@ -4,6 +4,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use librqbit_buffers::ByteBuf;
@@ -146,7 +147,7 @@ impl<'de> Deserialize<'de> for InfoHash {
 #[derive(Debug, Clone, Default)]
 pub struct TorrentSpec {
     pub info_hash: InfoHash,
-    pub info_bytes: Option<Vec<u8>>,
+    pub info_bytes: Option<Arc<[u8]>>,
     pub trackers: Vec<Vec<String>>,
     pub display_name: String,
     pub web_seeds: Vec<String>,
@@ -173,7 +174,7 @@ pub struct TorrentFileInfo {
 #[derive(Debug, Clone)]
 pub struct TorrentMetaInfo {
     pub info_hash: InfoHash,
-    pub info_bytes: Vec<u8>,
+    pub info_bytes: Arc<[u8]>,
     pub name: String,
     pub piece_length: u64,
     pub piece_hashes: Vec<[u8; 20]>,
@@ -187,7 +188,11 @@ pub struct TorrentMetaInfo {
 
 impl TorrentMetaInfo {
     /// Parse from raw bencoded `info` dictionary bytes and verify optional expected hash.
-    pub fn from_info_bytes(info_bytes: Vec<u8>, expected_hash: Option<InfoHash>) -> Result<Self> {
+    pub fn from_info_bytes(
+        info_bytes: impl Into<Arc<[u8]>>,
+        expected_hash: Option<InfoHash>,
+    ) -> Result<Self> {
+        let info_bytes: Arc<[u8]> = info_bytes.into();
         let computed = InfoHash::from_info_bytes(&info_bytes);
         if let Some(exp) = expected_hash
             && exp != computed
@@ -458,8 +463,8 @@ pub fn parse_from_bytes(data: &[u8]) -> Result<TorrentSpec> {
     let meta: TorrentMetaV1<ByteBuf<'_>> = librqbit_bencode::from_bytes(data)
         .map_err(|e| anyhow::anyhow!("failed to parse .torrent bencode: {e}"))?;
 
-    let info_bytes = meta.info.raw_bytes.0.to_vec();
-    let parsed_info = TorrentMetaInfo::from_info_bytes(info_bytes.clone(), None)?;
+    let info_bytes: Arc<[u8]> = Arc::from(meta.info.raw_bytes.0);
+    let parsed_info = TorrentMetaInfo::from_info_bytes(Arc::clone(&info_bytes), None)?;
 
     let mut trackers: Vec<Vec<String>> = Vec::new();
     if !meta.announce_list.is_empty() {

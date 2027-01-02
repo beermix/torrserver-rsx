@@ -71,12 +71,12 @@ fn query_param<'a>(request_line: &'a str, key: &str) -> Option<&'a str> {
 
 async fn spawn_metadata_only_seeder(
     info_hash: InfoHash,
-    info_bytes: Vec<u8>,
+    info_bytes: impl Into<Arc<[u8]>>,
     cancel: CancellationToken,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let info_bytes = Arc::new(info_bytes);
+    let info_bytes: Arc<[u8]> = info_bytes.into();
 
     tokio::spawn(async move {
         loop {

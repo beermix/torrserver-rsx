@@ -139,6 +139,9 @@ impl Cache {
                     if c.get_use_readers() > 0 {
                         c.get_rem_pieces();
                     }
+                    if c.filled() > c.capacity() {
+                        c.clean_pieces();
+                    }
                 }
             });
         }
@@ -448,6 +451,13 @@ impl Cache {
         self.reader_read_ahead.load(Ordering::Acquire)
     }
 
+    pub fn set_reader_read_ahead(&self, pct: i32) {
+        let clamped = pct.clamp(5, 100);
+        if self.reader_read_ahead.swap(clamped, Ordering::AcqRel) != clamped {
+            self.recompute_priorities();
+        }
+    }
+
     pub fn adjust_ra(&self, readahead: i64) {
         for r in self.readers_snapshot() {
             if r.is_prefetch.load(Ordering::Acquire) {
@@ -529,20 +539,30 @@ impl Cache {
         }
         let _reset = ResetFlag(&self.is_remove);
 
-        let rem_pieces = self.get_rem_pieces();
-        let filled = self.filled.load(Ordering::Acquire);
-        let capacity = self.capacity.load(Ordering::Acquire);
-        if filled > capacity && self.piece_length > 0 {
+        // Run up to 2 passes inside the lock so allocations that raced in while `is_remove`
+        // was set are evicted immediately instead of staying above capacity while paused.
+        for _ in 0..2 {
+            let rem_pieces = self.get_rem_pieces();
+            let filled = self.filled.load(Ordering::Acquire);
+            let capacity = self.capacity.load(Ordering::Acquire);
+            if filled <= capacity || self.piece_length == 0 || rem_pieces.is_empty() {
+                return;
+            }
             let mut rems = (filled - capacity) / (self.piece_length as i64) + 1;
+            let mut removed_any = false;
             for p in rem_pieces {
                 if self.is_closed() {
                     return;
                 }
                 self.remove_piece(&p);
+                removed_any = true;
                 rems -= 1;
                 if rems <= 0 {
-                    return;
+                    break;
                 }
+            }
+            if !removed_any {
+                return;
             }
         }
     }
@@ -763,7 +783,11 @@ impl Cache {
         }
 
         let readers = self.readers_snapshot();
-        let use_readers = readers.iter().filter(|r| r.is_use()).count().max(1);
+        let use_readers = readers
+            .iter()
+            .filter(|r| r.is_use() && !r.is_prefetch.load(Ordering::Acquire))
+            .count()
+            .max(1);
         let cap = self.capacity();
         let rah_pct = self.reader_read_ahead.load(Ordering::Acquire);
         let readers_state = readers
@@ -1099,5 +1123,55 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         mutator.join().unwrap();
+    }
+
+    #[test]
+    fn lazy_u64_block_bitmap_handles_boundaries_and_frees_on_complete() {
+        for num_blocks in [1usize, 63, 64, 65, 1024] {
+            let piece_len = num_blocks * crate::cache::piece::BLOCK_SIZE;
+            let p = Piece::new_mem(0, piece_len);
+            assert_eq!(p.bitmap_allocated_bytes(), 0, "untouched piece must use 0 bitmap bytes");
+            assert!(!p.all_blocks_received());
+
+            let blk = vec![0x5Au8; crate::cache::piece::BLOCK_SIZE];
+            for i in 0..num_blocks {
+                assert!(!p.all_blocks_received());
+                p.write_at(&blk, i * crate::cache::piece::BLOCK_SIZE).unwrap();
+            }
+            assert!(p.all_blocks_received(), "num_blocks={num_blocks}");
+            assert!(p.bitmap_allocated_bytes() <= num_blocks.div_ceil(64) * 8);
+
+            p.mark_complete();
+            assert_eq!(p.bitmap_allocated_bytes(), 0, "complete piece must free bitmap");
+            assert!(p.all_blocks_received());
+
+            p.release_keep_priority();
+            assert_eq!(p.bitmap_allocated_bytes(), 0);
+            assert!(!p.all_blocks_received());
+        }
+    }
+
+    #[test]
+    fn clean_pieces_and_hot_read_ahead_update() {
+        let cfg = BtConfig {
+            cache_size: 4 * 16_384,
+            reader_read_ahead: 95,
+            ..Default::default()
+        };
+        let cache = Cache::new(InfoHash([9u8; 20]), 16_384, 8 * 16_384, &cfg);
+        let payload = vec![0xABu8; 16_384];
+        for i in 0..6 {
+            cache.write_block(i, 0, &payload).unwrap();
+            cache.mark_piece_complete(i);
+        }
+        cache.clean_pieces();
+        assert!(cache.filled() <= cache.capacity(), "filled={} cap={}", cache.filled(), cache.capacity());
+
+        cache.set_reader_read_ahead(55);
+        assert_eq!(cache.reader_read_ahead_pct(), 55);
+        cache.set_reader_read_ahead(1);
+        assert_eq!(cache.reader_read_ahead_pct(), 5);
+        cache.set_reader_read_ahead(200);
+        assert_eq!(cache.reader_read_ahead_pct(), 100);
     }
 }

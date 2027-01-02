@@ -176,8 +176,8 @@ pub struct PeerContext {
     pub stats: Arc<TorrentStats>,
     pub metadata_assembler: Arc<MetadataAssembler>,
     pub get_scheduler: Arc<dyn Fn() -> Option<Arc<PieceScheduler>> + Send + Sync>,
-    pub get_info_bytes: Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
-    pub on_metadata_resolved: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    pub get_info_bytes: Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>,
+    pub on_metadata_resolved: Arc<dyn Fn(Arc<[u8]>) + Send + Sync>,
     pub on_pex_peers: mpsc::UnboundedSender<SocketAddr>,
     pub got_info_notify: Arc<Notify>,
     pub have_tx: broadcast::Sender<u32>,
@@ -827,13 +827,15 @@ pub(crate) async fn run_peer_session_tracked(
                                                     .metadata_assembler
                                                     .on_piece(piece, total_size, chunk)
                                                 {
+                                                    let shared_info: Arc<[u8]> =
+                                                        Arc::from(info_bytes);
                                                     if TorrentMetaInfo::from_info_bytes(
-                                                        info_bytes.clone(),
+                                                        Arc::clone(&shared_info),
                                                         Some(ctx.info_hash),
                                                     )
                                                     .is_ok()
                                                     {
-                                                        (ctx.on_metadata_resolved)(info_bytes);
+                                                        (ctx.on_metadata_resolved)(shared_info);
                                                     }
                                                 } else {
                                                     metadata_requested = false;

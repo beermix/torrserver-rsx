@@ -317,6 +317,15 @@ pub trait WebBackend: Send + Sync + 'static {
     fn set_torrent(&self, hash: &str, title: String, poster: String, category: String, data: String);
     fn rem_torrent(&self, hash: &str);
     fn drop_torrent(&self, hash: &str);
+
+    /// Removes all saved torrents (and their viewed/cache entries), batching DB work when supported.
+    fn wipe_torrents(&self) -> BoxFuture<'_, ()> {
+        for t in self.list_torrents() {
+            self.rem_torrent(&t.hash);
+        }
+        Box::pin(async {})
+    }
+
     fn save_torrent_to_db(&self, hash: &str);
     fn preload(&self, hash: &str, file_id: i32) -> BoxFuture<'_, anyhow::Result<()>>;
     fn cache_state(&self, hash: &str) -> Option<CacheStateDto>;
@@ -345,8 +354,8 @@ pub trait WebBackend: Send + Sync + 'static {
     ) -> BoxFuture<'_, anyhow::Result<Vec<u8>>>;
 
     // --- Viewed ---
-    fn set_viewed(&self, entry: ViewedEntryDto);
-    fn rem_viewed(&self, entry: ViewedEntryDto);
+    fn set_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()>;
+    fn rem_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()>;
     fn list_viewed(&self, hash: &str) -> Vec<ViewedEntryDto>;
 
     // --- FFProbe ---
@@ -501,7 +510,9 @@ impl WebBackend for InMemoryBackend {
     }
 
     fn rem_torrent(&self, hash: &str) {
-        self.torrents.write().remove(&hash.to_ascii_lowercase());
+        let key = hash.to_ascii_lowercase();
+        self.torrents.write().remove(&key);
+        self.viewed.write().retain(|v| v.hash != key);
     }
 
     fn drop_torrent(&self, hash: &str) {
@@ -593,7 +604,7 @@ impl WebBackend for InMemoryBackend {
         Box::pin(async move { res })
     }
 
-    fn set_viewed(&self, entry: ViewedEntryDto) {
+    fn set_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()> {
         let mut list = self.viewed.write();
         if let Some(existing) = list
             .iter_mut()
@@ -605,15 +616,17 @@ impl WebBackend for InMemoryBackend {
         } else {
             list.push(entry);
         }
+        Ok(())
     }
 
-    fn rem_viewed(&self, entry: ViewedEntryDto) {
+    fn rem_viewed(&self, entry: ViewedEntryDto) -> anyhow::Result<()> {
         let mut list = self.viewed.write();
         if entry.file_index == -1 || entry.file_index == 0 {
             list.retain(|v| v.hash != entry.hash);
         } else {
             list.retain(|v| !(v.hash == entry.hash && v.file_index == entry.file_index));
         }
+        Ok(())
     }
 
     fn list_viewed(&self, hash: &str) -> Vec<ViewedEntryDto> {

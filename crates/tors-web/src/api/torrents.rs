@@ -52,7 +52,7 @@ pub async fn torrents(
         "rem" => rem_torrent(state, req),
         "list" => list_torrents(state),
         "drop" => drop_torrent(state, req),
-        "wipe" => wipe_torrents(state),
+        "wipe" => wipe_torrents(state).await,
         other => Err(ApiError::bad_request(format!("unknown action: \"{other}\""))),
     }
 }
@@ -143,10 +143,8 @@ fn drop_torrent(state: Arc<AppState>, req: TorrReq) -> Result<Response, ApiError
     Ok(StatusCode::OK.into_response())
 }
 
-fn wipe_torrents(state: Arc<AppState>) -> Result<Response, ApiError> {
-    for t in state.backend.list_torrents() {
-        state.backend.rem_torrent(&t.hash);
-    }
+async fn wipe_torrents(state: Arc<AppState>) -> Result<Response, ApiError> {
+    state.backend.wipe_torrents().await;
     Ok(StatusCode::OK.into_response())
 }
 

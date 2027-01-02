@@ -25,12 +25,15 @@ pub fn migrate_single(
         return Ok(false);
     }
 
-    target.set(xpath, name, &source_data);
+    target
+        .set(xpath, name, &source_data)
+        .map_err(|e| format!("write failed for {xpath}/{name}: {e}"))?;
     verify_migration(target, xpath, name, &source_data)?;
     Ok(true)
 }
 
-/// Migrates all entries in `xpath` from `source` to `target` (never overwriting existing entries).
+/// Migrates all entries in `xpath` from `source` to `target` (never overwriting existing entries),
+/// using a single atomic batch `set_many` write when possible.
 /// Returns `(migrated, skipped, first_error)`.
 pub fn migrate_all(
     source: &dyn TorrServerDb,
@@ -42,21 +45,91 @@ pub fn migrate_all(
         return (0, 0, None);
     }
 
-    let mut migrated = 0usize;
+    let is_viewed = xpath.trim().eq_ignore_ascii_case("viewed");
+    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
     let mut skipped = 0usize;
-    let mut first_error = None;
 
-    for name in names {
-        let Some(source_data) = source.get(xpath, &name) else {
-            skipped += 1;
-            continue;
-        };
-        if target.get(xpath, &name).is_some() {
-            skipped += 1;
-            continue;
+    if is_viewed {
+        // Normalize lowercase hashes, merge case-colliding keys, convert legacy `{"1":{}}`,
+        // and drop empty `{}` tombstones instead of copying junk into the target backend.
+        let mut merged_by_hash: BTreeMap<String, BTreeMap<i32, f64>> = BTreeMap::new();
+        for name in names {
+            let key = name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let Some(source_data) = source.get(xpath, &name) else {
+                skipped += 1;
+                continue;
+            };
+            if target.get(xpath, &key).is_some() {
+                skipped += 1;
+                continue;
+            }
+            let parsed = read_viewed_indexes(Some(&source_data));
+            if parsed.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let already_seen = merged_by_hash.contains_key(&key);
+            if already_seen {
+                skipped += 1;
+            }
+            let entry = merged_by_hash.entry(key).or_default();
+            for (idx, tc) in parsed {
+                entry
+                    .entry(idx)
+                    .and_modify(|cur| {
+                        if tc > *cur {
+                            *cur = tc;
+                        }
+                    })
+                    .or_insert(tc);
+            }
         }
-        target.set(xpath, &name, &source_data);
-        match verify_migration(target, xpath, &name, &source_data) {
+        for (key, map) in merged_by_hash {
+            match serialize_viewed_indexes(&map) {
+                Ok(buf) => pending.push((key, buf)),
+                Err(e) => {
+                    return (
+                        0,
+                        skipped,
+                        Some(format!("serialize normalized Viewed/{key} failed: {e}")),
+                    );
+                }
+            }
+        }
+    } else {
+        for name in names {
+            let Some(source_data) = source.get(xpath, &name) else {
+                skipped += 1;
+                continue;
+            };
+            if target.get(xpath, &name).is_some() {
+                skipped += 1;
+                continue;
+            }
+            pending.push((name, source_data));
+        }
+    }
+
+    if pending.is_empty() {
+        return (0, skipped, None);
+    }
+
+    let batch_refs: Vec<(&str, &[u8])> = pending
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    if let Err(e) = target.set_many(xpath, &batch_refs) {
+        return (0, skipped, Some(format!("batch write failed for {xpath}: {e}")));
+    }
+
+    let mut migrated = 0usize;
+    let mut first_error = None;
+    for (name, source_data) in &pending {
+        match verify_migration(target, xpath, name, source_data) {
             Ok(()) => migrated += 1,
             Err(e) => {
                 tracing::warn!("Migration failed for {xpath}/{name}: {e}");
@@ -100,51 +173,84 @@ pub fn smart_migrate(
             Ok(())
         }
         "sync_both" => {
-            migrate_missing(primary_db, json_db, "Settings", "BitTorr");
-            sync_viewed_simple(primary_db, json_db);
+            migrate_missing(primary_db, json_db, "Settings", "BitTorr")?;
+            sync_viewed_simple(primary_db, json_db)?;
             Ok(())
         }
         other => Err(format!("unknown migration direction: {other}")),
     }
 }
 
-fn migrate_missing(db1: &dyn TorrServerDb, db2: &dyn TorrServerDb, xpath: &str, name: &str) {
+fn migrate_missing(
+    db1: &dyn TorrServerDb,
+    db2: &dyn TorrServerDb,
+    xpath: &str,
+    name: &str,
+) -> Result<(), String> {
     if db2.get(xpath, name).is_none()
         && let Some(data) = db1.get(xpath, name)
     {
-        db2.set(xpath, name, &data);
+        db2.set(xpath, name, &data)
+            .map_err(|e| format!("sync {xpath}/{name} to db2 failed: {e}"))?;
     }
     if db1.get(xpath, name).is_none()
         && let Some(data) = db2.get(xpath, name)
     {
-        db1.set(xpath, name, &data);
+        db1.set(xpath, name, &data)
+            .map_err(|e| format!("sync {xpath}/{name} to db1 failed: {e}"))?;
     }
+    Ok(())
 }
 
-fn sync_viewed_simple(db1: &dyn TorrServerDb, db2: &dyn TorrServerDb) {
+fn sync_viewed_simple(db1: &dyn TorrServerDb, db2: &dyn TorrServerDb) -> Result<(), String> {
     let mut all_hashes = BTreeSet::new();
     for h in db1.list("Viewed") {
-        all_hashes.insert(h);
+        all_hashes.insert(h.to_ascii_lowercase());
     }
     for h in db2.list("Viewed") {
-        all_hashes.insert(h);
+        all_hashes.insert(h.to_ascii_lowercase());
     }
+    let mut merged_entries: Vec<(String, Vec<u8>)> = Vec::new();
     for hash in all_hashes {
         let d1 = db1.get("Viewed", &hash);
         let d2 = db2.get("Viewed", &hash);
         if let Some(merged) = merge_viewed_data_simple(d1.as_deref(), d2.as_deref()) {
-            db1.set("Viewed", &hash, &merged);
-            db2.set("Viewed", &hash, &merged);
+            merged_entries.push((hash, merged));
         }
     }
+    let refs: Vec<(&str, &[u8])> = merged_entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    if !refs.is_empty() {
+        db1.set_many("Viewed", &refs)
+            .map_err(|e| format!("sync_viewed db1 failed: {e}"))?;
+        db2.set_many("Viewed", &refs)
+            .map_err(|e| format!("sync_viewed db2 failed: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Merges two viewed JSON index payloads, keeping the larger timecode when both specify one.
 pub fn merge_viewed_data_simple(data1: Option<&[u8]>, data2: Option<&[u8]>) -> Option<Vec<u8>> {
     match (data1, data2) {
         (None, None) => None,
-        (Some(a), None) => Some(a.to_vec()),
-        (None, Some(b)) => Some(b.to_vec()),
+        (Some(a), None) => {
+            let m = read_viewed_indexes(Some(a));
+            if m.is_empty() {
+                None
+            } else {
+                serialize_viewed_indexes(&m).ok()
+            }
+        }
+        (None, Some(b)) => {
+            let m = read_viewed_indexes(Some(b));
+            if m.is_empty() {
+                None
+            } else {
+                serialize_viewed_indexes(&m).ok()
+            }
+        }
         (Some(a), Some(b)) => {
             let m1 = read_viewed_indexes(Some(a));
             let m2 = read_viewed_indexes(Some(b));
@@ -159,7 +265,11 @@ pub fn merge_viewed_data_simple(data1: Option<&[u8]>, data2: Option<&[u8]>) -> O
                     })
                     .or_insert(v);
             }
-            serialize_viewed_indexes(&merged).ok()
+            if merged.is_empty() {
+                None
+            } else {
+                serialize_viewed_indexes(&merged).ok()
+            }
         }
     }
 }
@@ -191,8 +301,6 @@ fn verify_migration(
     match is_json_equal(original, &migrated) {
         Ok(true) => Ok(()),
         Ok(false) => Err(format!("data mismatch after migration for {xpath}/{name}")),
-        Err(e) => Err(format!(
-            "verification failed for {xpath}/{name}: {e}"
-        )),
+        Err(e) => Err(format!("verification failed for {xpath}/{name}: {e}")),
     }
 }

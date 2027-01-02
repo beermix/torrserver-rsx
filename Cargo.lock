@@ -3113,12 +3113,16 @@ dependencies = [
  "chrono",
  "hex",
  "ipnet",
+ "librqbit-bencode",
+ "librqbit-buffers",
+ "librqbit-core",
  "parking_lot 0.13.0",
  "redb",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

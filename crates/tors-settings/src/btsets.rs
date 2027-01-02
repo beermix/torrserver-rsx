@@ -1,7 +1,6 @@
 //! BitTorrent and server configuration matching Go `settings.BTSets` (PascalCase JSON).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Built-in remote trackers list mirrors, tried in order.
 pub const DEFAULT_TRACKERS_LIST_URLS: &[&str] = &[
@@ -94,6 +93,7 @@ pub struct BtSets {
     pub default_trackers: String,
     #[serde(rename = "TorrentDisconnectTimeout", default)]
     pub torrent_disconnect_timeout: i32,
+    /// Retained for WebUI/API JSON compatibility (tracing verbosity is controlled via `RUST_LOG`).
     #[serde(rename = "EnableDebug", default)]
     pub enable_debug: bool,
 
@@ -108,6 +108,7 @@ pub struct BtSets {
     pub disable_tcp: bool,
     #[serde(rename = "DisableUTP", default)]
     pub disable_utp: bool,
+    /// Retained for WebUI/API JSON compatibility (UPnP port mapping is not active in torrserver-rsx).
     #[serde(rename = "DisableUPNP", default)]
     pub disable_upnp: bool,
     #[serde(rename = "DisableDHT", default)]
@@ -217,17 +218,14 @@ impl BtSets {
     /// - Defaults `EnableVirtualDiscs` to `true` when the key is absent.
     /// - Populates `DefaultTrackers` when both tracker list fields are empty.
     pub fn from_json_bytes_migrated(buf: &[u8]) -> Result<Self, serde_json::Error> {
+        // `EnableVirtualDiscs` already uses `default = "default_true"`, so missing keys default
+        // to `true` while explicit `false` is preserved in a single deserialize pass.
         let mut sets: BtSets = serde_json::from_slice(buf)?;
         if sets.reader_read_ahead < 5 {
             sets.reader_read_ahead = 5;
         }
         if sets.tmdb_settings.api_url.is_empty() {
             sets.tmdb_settings = TmdbConfig::default();
-        }
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(buf) {
-            if !map.contains_key("EnableVirtualDiscs") {
-                sets.enable_virtual_discs = true;
-            }
         }
         if sets.trackers_list_url.is_empty() && sets.default_trackers.is_empty() {
             sets.default_trackers = DEFAULT_TRACKERS_TEXT.to_string();

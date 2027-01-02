@@ -231,6 +231,23 @@ fn should_run_dht_crawl(
             && active_peers < DHT_CRAWL_ACTIVE_THRESHOLD)
 }
 
+/// Defers periodic DHT crawl waves when a torrent with metadata is already healthy
+/// (enough active seeders/unchoked peers and either cache >= 50% full or download >= 2 MB/s).
+/// Prevents repeated CGNAT UDP waves on low-seed torrents that are streaming smoothly.
+fn should_defer_dht_wave(
+    has_meta: bool,
+    unchoked_peers: i32,
+    connected_seeders: i32,
+    cache_filled: i64,
+    cache_cap: i64,
+    dl_speed: f64,
+) -> bool {
+    has_meta
+        && (unchoked_peers >= 3 || connected_seeders >= 2)
+        && ((cache_cap > 0 && cache_filled.saturating_mul(2) >= cache_cap)
+            || dl_speed >= 2_000_000.0)
+}
+
 fn should_skip_extra_retracker(
     active_peers: i32,
     unchoked_peers: i32,
@@ -484,7 +501,51 @@ impl Torrent {
     }
 
     pub fn spec(&self) -> TorrentSpec {
-        self.spec.read().clone()
+        let mut s = self.spec.read().clone();
+        if s.info_bytes.is_none()
+            && let Some(m) = self.meta.read().as_ref()
+        {
+            s.info_bytes = Some(Arc::clone(&m.info_bytes));
+        }
+        s
+    }
+
+    /// Returns shared raw bencoded `info` bytes without copying.
+    pub fn info_bytes(&self) -> Option<Arc<[u8]>> {
+        if let Some(m) = self.meta.read().as_ref() {
+            return Some(Arc::clone(&m.info_bytes));
+        }
+        self.spec.read().info_bytes.clone()
+    }
+
+    /// Returns tiered tracker URLs from the spec without cloning `info_bytes`.
+    pub fn trackers(&self) -> Vec<Vec<String>> {
+        self.spec.read().trackers.clone()
+    }
+
+    /// Returns flattened tracker URLs from the spec without cloning `info_bytes`.
+    pub fn flat_trackers(&self) -> Vec<String> {
+        self.spec
+            .read()
+            .trackers
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns display name from the spec without cloning `info_bytes`.
+    pub fn display_name(&self) -> String {
+        self.spec.read().display_name.clone()
+    }
+
+    /// Returns canonical raw BitTorrent `file_stats` if metadata is loaded.
+    pub fn raw_file_stats_vec(&self) -> Vec<TorrentFileStat> {
+        self.meta
+            .read()
+            .as_ref()
+            .map(|m| raw_file_stats(m))
+            .unwrap_or_default()
     }
 
     /// Returns the deduplicated tracker list actually announced by this active torrent
@@ -621,21 +682,20 @@ impl Torrent {
     }
 
     /// Applies resolved bencoded `info` bytes, initializing `TorrentMetaInfo`, `Cache`, and `PieceScheduler`.
-    pub(crate) fn apply_metadata(self: &Arc<Self>, info_bytes: Vec<u8>) {
+    pub(crate) fn apply_metadata(self: &Arc<Self>, info_bytes: Arc<[u8]>) {
         if self.meta.read().is_some() || self.is_closed() {
             return;
         }
-        let Ok(parsed) = TorrentMetaInfo::from_info_bytes(info_bytes.clone(), Some(self.info_hash))
-        else {
+        let Ok(parsed) = TorrentMetaInfo::from_info_bytes(info_bytes, Some(self.info_hash)) else {
             return;
         };
         let parsed = Arc::new(parsed);
 
         {
             let mut spec = self.spec.write();
-            if spec.info_bytes.is_none() {
-                spec.info_bytes = Some(info_bytes);
-            }
+            // Avoid duplicating `info_bytes` between `Torrent.spec` and `TorrentMetaInfo`;
+            // `info_bytes()` reads directly from `self.meta` once resolved.
+            spec.info_bytes = None;
             if spec.display_name.is_empty() {
                 spec.display_name = parsed.name.clone();
             }
@@ -754,6 +814,7 @@ impl Torrent {
                 let mut f = self.fields.lock();
                 if f.stat == TorrentStat::TorrentGettingInfo {
                     f.stat = TorrentStat::TorrentAdded;
+                    f.expired_at = Instant::now() + Duration::from_secs(disconnect_secs);
                 }
             }
             false
@@ -799,7 +860,6 @@ impl Torrent {
         let f = self.fields.lock();
         let meta = self.meta.read().clone();
         let cache = self.cache.read().clone();
-        let spec = self.spec.read().clone();
 
         let mut st = TorrentStatus {
             title: f.title.clone(),
@@ -866,16 +926,19 @@ impl Torrent {
             th.add_field(Tag::Poster, &st.poster);
             th.add_field(Tag::Category, &st.category);
             th.add_field(Tag::Size, st.torrent_size.to_string());
-            if let Some(first_tier) = spec.trackers.first() {
-                for tr in first_tier {
-                    th.add_field(Tag::Tracker, tr);
+            {
+                let spec_guard = self.spec.read();
+                if let Some(first_tier) = spec_guard.trackers.first() {
+                    for tr in first_tier {
+                        th.add_field(Tag::Tracker, tr);
+                    }
                 }
             }
             if let Ok(token) = torrshash::pack(&th) {
                 st.torrs_hash = token;
             }
-        } else if let Some(ref info_bytes) = spec.info_bytes
-            && let Ok(m) = TorrentMetaInfo::from_info_bytes(info_bytes.clone(), Some(self.info_hash))
+        } else if let Some(info_bytes) = self.spec.read().info_bytes.clone()
+            && let Ok(m) = TorrentMetaInfo::from_info_bytes(info_bytes, Some(self.info_hash))
         {
             // Match Go `api/m3u.go::statusFromSpec`: expose file_stats from cached info_bytes
             // for DB-only torrents (needed for `MergeAllM3U=true` without waking torrents).
@@ -1350,11 +1413,7 @@ impl Torrent {
                     .upgrade()
                     .and_then(|t| t.scheduler.read().clone())
             }),
-            get_info_bytes: Arc::new(move || {
-                weak_info
-                    .upgrade()
-                    .and_then(|t| t.spec.read().info_bytes.clone())
-            }),
+            get_info_bytes: Arc::new(move || weak_info.upgrade().and_then(|t| t.info_bytes())),
             on_metadata_resolved: Arc::new(move |bytes| {
                 if let Some(t) = weak_meta.upgrade() {
                     t.apply_metadata(bytes);
@@ -1894,7 +1953,16 @@ impl Torrent {
                 let act = crawler_this.stats.active_peers.load(Ordering::Relaxed);
                 let unchoked = crawler_this.stats.unchoked_peers.load(Ordering::Relaxed);
                 let sds = crawler_this.stats.connected_seeders.load(Ordering::Relaxed);
-                if !should_run_dht_crawl(has_meta, act, unchoked, sds) {
+                let (cache_filled, cache_cap) = crawler_this
+                    .cache
+                    .read()
+                    .as_ref()
+                    .map(|c| (c.live_filled(), c.capacity()))
+                    .unwrap_or((0, 0));
+                let dl_speed = crawler_this.fields.lock().download_speed;
+                if !should_run_dht_crawl(has_meta, act, unchoked, sds)
+                    || should_defer_dht_wave(has_meta, unchoked, sds, cache_filled, cache_cap, dl_speed)
+                {
                     tokio::select! {
                         _ = crawler_cancel.cancelled() => return,
                         _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
@@ -2011,7 +2079,16 @@ impl Torrent {
                     let act = this.stats.active_peers.load(Ordering::Relaxed);
                     let unchoked = this.stats.unchoked_peers.load(Ordering::Relaxed);
                     let sds = this.stats.connected_seeders.load(Ordering::Relaxed);
-                    if !should_run_dht_crawl(has_meta, act, unchoked, sds) {
+                    let (cache_filled, cache_cap) = this
+                        .cache
+                        .read()
+                        .as_ref()
+                        .map(|c| (c.live_filled(), c.capacity()))
+                        .unwrap_or((0, 0));
+                    let dl_speed = this.fields.lock().download_speed;
+                    if !should_run_dht_crawl(has_meta, act, unchoked, sds)
+                        || should_defer_dht_wave(has_meta, unchoked, sds, cache_filled, cache_cap, dl_speed)
+                    {
                         tokio::select! {
                             _ = cancel.cancelled() => return,
                             _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
@@ -2095,6 +2172,16 @@ impl Torrent {
             };
             if expired {
                 tracing::info!("Torrent close by timeout {}", self.info_hash);
+                self.close();
+                return;
+            }
+        } else {
+            let expired_meta = {
+                let f = self.fields.lock();
+                f.stat == TorrentStat::TorrentAdded && f.expired_at <= Instant::now()
+            };
+            if expired_meta {
+                tracing::info!("Torrent without metadata close by timeout {}", self.info_hash);
                 self.close();
                 return;
             }
@@ -2734,6 +2821,13 @@ mod tests {
         assert_eq!(dht_starving_retry_delay(3), Duration::from_secs(30));
         assert_eq!(dht_starving_retry_delay(4), Duration::from_secs(60));
         assert_eq!(dht_starving_retry_delay(10), Duration::from_secs(60));
+
+        // Healthy low-seed torrent with warm cache or good throughput defers DHT waves.
+        assert!(!should_defer_dht_wave(false, 5, 5, 400, 400, 10_000_000.0));
+        assert!(!should_defer_dht_wave(true, 1, 1, 400, 400, 10_000_000.0));
+        assert!(!should_defer_dht_wave(true, 4, 2, 100, 400, 500_000.0));
+        assert!(should_defer_dht_wave(true, 3, 1, 200, 400, 0.0));
+        assert!(should_defer_dht_wave(true, 0, 2, 0, 400, 2_500_000.0));
     }
 
     #[tokio::test]

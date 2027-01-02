@@ -31,7 +31,7 @@ use tors_bt::{
 /// Spawns a real BitTorrent seeder on 127.0.0.1:0 supporting BEP 3 + BEP 10 + BEP 9 `ut_metadata`.
 async fn spawn_loopback_seeder(
     info_hash: InfoHash,
-    info_bytes: Vec<u8>,
+    info_bytes: impl Into<Arc<[u8]>>,
     payload: Vec<u8>,
     piece_length: usize,
     cancel: CancellationToken,
@@ -41,7 +41,7 @@ async fn spawn_loopback_seeder(
     let direct_conns = Arc::new(AtomicUsize::new(0));
     let direct_conns_clone = Arc::clone(&direct_conns);
 
-    let info_bytes = Arc::new(info_bytes);
+    let info_bytes: Arc<[u8]> = info_bytes.into();
     let payload = Arc::new(payload);
 
     tokio::spawn(async move {
@@ -68,7 +68,7 @@ async fn spawn_loopback_seeder(
 async fn serve_seeder_peer(
     mut stream: TcpStream,
     info_hash: InfoHash,
-    info_bytes: Arc<Vec<u8>>,
+    info_bytes: Arc<[u8]>,
     payload: Arc<Vec<u8>>,
     piece_length: usize,
     cancel: CancellationToken,

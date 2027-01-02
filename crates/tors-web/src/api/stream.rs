@@ -110,13 +110,13 @@ pub async fn stream(
 
     let tor = match existing {
         Some(t) => {
-            if !not_auth || title.is_empty() {
+            if not_auth || title.is_empty() {
                 title = t.title.clone();
             }
-            if !not_auth || poster.is_empty() {
+            if not_auth || poster.is_empty() {
                 poster = t.poster.clone();
             }
-            if !not_auth || category.is_empty() {
+            if not_auth || category.is_empty() {
                 category = t.category.clone();
             }
             data = t.data.clone();
@@ -311,12 +311,14 @@ async fn stream_file(
         .list_viewed(&tor.hash)
         .iter()
         .any(|v| v.file_index == file_id);
-    if !already_viewed {
-        state.backend.set_viewed(ViewedEntryDto {
+    if !already_viewed
+        && let Err(e) = state.backend.set_viewed(ViewedEntryDto {
             hash: tor.hash.clone(),
             file_index: file_id,
             timecode: 0.0,
-        });
+        })
+    {
+        tracing::warn!("auto-mark viewed failed for {}/{file_id}: {e}", tor.hash);
     }
 
     let timeout = state.backend.get_settings().torrent_disconnect_timeout;
