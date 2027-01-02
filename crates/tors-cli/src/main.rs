@@ -18,10 +18,14 @@ use tors_settings::{
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "torrserver",
-    version = tors_web::VERSION,
-    about = "torrserver-rsx — pure-Rust torrent streaming server"
+    about = "torrserver-rsx — pure-Rust torrent streaming server",
+    disable_version_flag = true
 )]
 pub struct Cli {
+    /// Print version
+    #[arg(short = 'V', long = "version")]
+    pub version: bool,
+
     /// web server port (default 8090)
     #[arg(short = 'p', long = "port", default_value = DEFAULT_PORT)]
     pub port: String,
@@ -159,12 +163,17 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.version {
+        println!("{}", tors_web::VERSION);
+        return Ok(());
+    }
+
     init_tracing();
 
     // Install pure-Rust RustCrypto TLS provider before any TLS client/server use.
     let _ = rustls_rustcrypto::provider().install_default();
 
-    let cli = Cli::parse();
     let mut args = cli.into_exec_args();
 
     let mut log_handles = LogHandles::init(&args.log_path, &args.web_log_path);
@@ -427,5 +436,15 @@ mod tests {
         let mut args = cli.into_exec_args();
         assert!(args.https_only);
         assert!(args.validate().is_err());
+    }
+
+    #[test]
+    fn parses_version_flag_exact_string() {
+        for flag in ["--version", "-V"] {
+            let cli = Cli::try_parse_from(["torrserver", flag])
+                .expect("version flag should parse");
+            assert!(cli.version);
+        }
+        assert_eq!(tors_web::VERSION, "torrserver-rsx 1.5.0");
     }
 }

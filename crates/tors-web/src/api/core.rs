@@ -17,7 +17,7 @@ use crate::error::ApiError;
 use crate::tls_server::IsTlsConnection;
 use crate::AppState;
 
-/// `GET /echo` -> `200 text/plain` `torrserver-rsx 1.4.0`
+/// `GET /echo` -> `200 text/plain` `torrserver-rsx 1.5.0`
 pub async fn echo() -> impl IntoResponse {
     (
         StatusCode::OK,

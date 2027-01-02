@@ -179,7 +179,7 @@ async fn test_echo_version() {
     let (status, headers, bytes) = body_bytes(resp).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(String::from_utf8(bytes).unwrap(), VERSION);
-    assert_eq!(VERSION, "torrserver-rsx 1.4.0");
+    assert_eq!(VERSION, "torrserver-rsx 1.5.0");
     assert!(headers
         .get(header::CONTENT_TYPE)
         .unwrap()

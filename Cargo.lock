@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "tors-bt"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "tors-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "tors-disc"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "tors-integrations"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "tors-media"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "tors-settings"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "tors-web"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",

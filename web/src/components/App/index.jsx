@@ -77,7 +77,7 @@ export default function App() {
                   </StyledIconButton>
 
                   <Typography variant='h6' noWrap>
-                    {torrServerVersion || 'torrserver-rsx 1.4.0'}
+                    {torrServerVersion || 'torrserver-rsx 1.5.0'}
                   </Typography>
 
                   <div

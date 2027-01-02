@@ -435,7 +435,10 @@ impl McpBackend for AppMcpBackend {
                         "enabled": false,
                         "query": query,
                         "results": [],
-                        "message": "external indexers (RuTor/Torznab) are disabled in torrserver-rsx 1.4; use list_torrents with search parameter"
+                        "message": format!(
+                            "external indexers (RuTor/Torznab) are disabled in {}; use list_torrents with search parameter",
+                            crate::VERSION
+                        )
                     }))
                 }
                 // Keep compatibility convenience tool for callers expecting `get_settings`.

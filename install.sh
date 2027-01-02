@@ -15,7 +15,7 @@ Usage: install.sh [options]
 Options:
   --port <N>         HTTP server port (default: 8090)
   --dir <PATH>       Data/config directory
-  --version <TAG>    Release tag to install, e.g. v1.4.0 (default: latest)
+  --version <TAG>    Release tag to install, e.g. v1.5.0 (default: latest)
   --bin-only         Install binary only, do not configure a service
   --uninstall        Stop/remove service and binary (keeps data directory)
   -h, --help         Show this help
